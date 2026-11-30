@@ -16,6 +16,8 @@ import org.springframework.web.client.RestClientException;
 
 @Component
 public class TelegramApi {
+    public static final int MAX_MESSAGE_LENGTH = 4096;
+
     private final RestClient client;
     private final TelegramOwner owner;
     private final ObjectMapper objectMapper;
@@ -46,6 +48,10 @@ public class TelegramApi {
             throw new RestClientException("В ответе getUpdates отсутствует список обновлений.");
         }
         return updates;
+    }
+
+    public String ownerId() {
+        return owner.id();
     }
 
     public void sendMessage(String text) {

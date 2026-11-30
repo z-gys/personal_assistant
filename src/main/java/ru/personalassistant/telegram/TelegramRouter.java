@@ -22,18 +22,21 @@ class TelegramRouter {
     private final TelegramOwner owner;
     private final TelegramApi api;
     private final Map<TelegramHandler.Route, TelegramHandler> handlers;
+    private final TelegramOperations operations;
 
-    TelegramRouter(TelegramOwner owner, TelegramApi api, List<TelegramHandler> handlers) {
+    TelegramRouter(TelegramOwner owner, TelegramApi api, List<TelegramHandler> handlers,
+            TelegramOperations operations) {
         this.owner = owner;
         this.api = api;
         this.handlers = handlers.stream().collect(
                 Collectors.toUnmodifiableMap(TelegramHandler::route, Function.identity()));
+        this.operations = operations;
     }
 
-    void route(JsonNode update, long updateId, String botUsername) {
+    void route(JsonNode update, long updateId, String botUsername, long receivedAt) {
         JsonNode message = update.path("message");
         if (isOwnerChat(message.path("from"), message.path("chat"))) {
-            routeCommand(message.path("text").textValue(), updateId, botUsername);
+            routeCommand(message.path("text").textValue(), updateId, botUsername, receivedAt);
             return;
         }
 
@@ -53,7 +56,7 @@ class TelegramRouter {
         return value.isIntegralNumber() && value.canConvertToLong() && value.longValue() == expected;
     }
 
-    private void routeCommand(String text, long updateId, String botUsername) {
+    private void routeCommand(String text, long updateId, String botUsername, long receivedAt) {
         if (text == null) {
             return;
         }
@@ -65,10 +68,15 @@ class TelegramRouter {
         if (addressee != null && !botUsername.equalsIgnoreCase(addressee)) {
             return;
         }
-        TelegramHandler handler = handlers.get(
-                new TelegramHandler.Route(TelegramHandler.Type.COMMAND, matcher.group(1)));
+        String name = matcher.group(1);
+        String argument = text.substring(matcher.end()).strip();
+        TelegramHandler.Request request = request(updateId);
+        if (operations.dispatch(name, request, argument, receivedAt)) {
+            return;
+        }
+        TelegramHandler handler = handlers.get(new TelegramHandler.Route(TelegramHandler.Type.COMMAND, name));
         if (handler != null) {
-            handler.handle().accept(request(updateId), text.substring(matcher.end()).strip());
+            handler.handle().accept(request, argument);
         }
     }
 

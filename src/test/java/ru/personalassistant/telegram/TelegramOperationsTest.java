@@ -1,0 +1,416 @@
+package ru.personalassistant.telegram;
+
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.boot.convert.ApplicationConversionService;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.mock.http.client.MockClientHttpRequest;
+import org.springframework.test.web.client.ExpectedCount;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.test.web.client.response.MockRestResponseCreators;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClient;
+
+@ExtendWith(OutputCaptureExtension.class)
+class TelegramOperationsTest {
+    private static final String PROGRESS = "Ещё работаю над запросом.";
+    private static final String TIMEOUT = "Не удалось получить результат вовремя. Попробуйте ещё раз.";
+    private static final String FAILURE = "Не удалось выполнить запрос. Попробуйте позже.";
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final TelegramOwner OWNER = new TelegramOwner("owner", 101, 202);
+    private static final TelegramHandler.Request REQUEST = new TelegramHandler.Request("owner", 42);
+
+    @ParameterizedTest
+    @EnumSource(TelegramOperation.Command.class)
+    void confirmsOnlyAfterTelegramAcknowledgesAndMeasuresTheOneSecondBoundary(
+            TelegramOperation.Command command, CapturedOutput output) throws Exception {
+        CommandExample example = example(command);
+        for (int milliseconds : List.of(1000, 1001)) {
+            AtomicInteger preparations = new AtomicInteger();
+            AtomicInteger writes = new AtomicInteger();
+            try (Fixture fixture = new Fixture(new TelegramOperation(command, (request, argument) -> {
+                assertThat(request).isEqualTo(REQUEST);
+                assertThat(argument).isEqualTo(example.argument());
+                preparations.incrementAndGet();
+                return () -> {
+                    writes.incrementAndGet();
+                    return new TelegramOperation.Reply("Готово.");
+                };
+            }))) {
+                fixture.onSend = () -> {
+                    assertThat(preparations).hasValue(0);
+                    fixture.advance(Duration.ofMillis(milliseconds - 200L));
+                };
+                fixture.route(example.input());
+                fixture.advance(Duration.ofMillis(200)); // Ожидание в очереди тоже входит в порог.
+                assertThat(fixture.messages).isEmpty();
+                fixture.runNext();
+                assertThat(fixture.messages).containsExactly(example.confirmation());
+                assertThat(preparations).hasValue(0);
+                assertThat(writes).hasValue(0);
+                assertThat(output.getAll().contains("Подтверждение /" + command.route + " превысило 1000 мс"))
+                        .isEqualTo(milliseconds == 1001);
+                fixture.onSend = () -> {};
+                fixture.runNext();
+                assertThat(preparations).hasValue(1);
+                assertThat(writes).hasValue(1);
+                assertThat(fixture.messages).containsExactly(example.confirmation(), "Готово.");
+                fixture.advance(Duration.ofMinutes(10));
+                fixture.runPending();
+                assertThat(fixture.messages).hasSize(2);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(TelegramOperation.Command.class)
+    void reportsEveryThirtySecondsAndDropsAResultThatArrivesAfterTheDefaultDeadline(
+            TelegramOperation.Command command) throws Exception {
+        CommandExample example = example(command);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch interrupted = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger writes = new AtomicInteger();
+        try (Fixture fixture = new Fixture(new TelegramOperation(command, (request, argument) -> {
+            started.countDown();
+            awaitDespiteInterrupt(release, interrupted);
+            return () -> {
+                writes.incrementAndGet();
+                return new TelegramOperation.Reply("Поздний результат.");
+            };
+        }))) {
+            fixture.route(example.input());
+            fixture.runNext();
+            Thread preparation = Thread.startVirtualThread(fixture.workers.getQueue().remove());
+            try {
+                assertThat(started.await(5, SECONDS)).isTrue();
+                int progressCount = command == TelegramOperation.Command.ASK ? 4 : 9;
+                for (int tick = 1; tick <= progressCount; tick++) {
+                    fixture.advance(Duration.ofSeconds(30).minusNanos(1));
+                    fixture.runPending();
+                    assertThat(fixture.messages).hasSize(tick);
+                    fixture.advance(Duration.ofNanos(1));
+                    fixture.runPending();
+                    assertThat(fixture.messages).hasSize(tick + 1).last().isEqualTo(PROGRESS);
+                }
+                fixture.advance(Duration.ofSeconds(30).minusNanos(1));
+                fixture.runPending();
+                assertThat(fixture.messages).hasSize(1 + progressCount);
+                fixture.advance(Duration.ofNanos(1));
+                fixture.runPending();
+                assertThat(fixture.messages).hasSize(2 + progressCount).last().isEqualTo(TIMEOUT);
+                assertThat(interrupted.await(5, SECONDS)).isTrue();
+            } finally {
+                release.countDown();
+                assertThat(preparation.join(Duration.ofSeconds(5))).isTrue();
+            }
+            fixture.advance(Duration.ofMinutes(10));
+            fixture.runPending();
+            assertThat(writes).hasValue(0);
+            assertThat(fixture.messages).doesNotContain("Поздний результат.").last().isEqualTo(TIMEOUT);
+            assertThat(fixture.messages.stream().filter(TIMEOUT::equals)).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(TelegramOperation.Command.class)
+    void usesConfiguredProgressAndSeparateTimeoutsEvenWhenTheTimerRunsLate(TelegramOperation.Command command)
+            throws Exception {
+        CommandExample example = example(command);
+        AtomicInteger writes = new AtomicInteger();
+        AtomicReference<ManualTimers> fixtureClock = new AtomicReference<>();
+        Map<String, Object> properties = Map.of(
+                "telegram.operations.progress-interval", "PT0.5S",
+                "telegram.operations.ask-timeout", "PT1S",
+                "telegram.operations.link-timeout", "PT2S");
+        try (Fixture fixture = new Fixture(properties, new TelegramOperation(command, (request, argument) -> {
+            long remainder = command == TelegramOperation.Command.ASK ? 500 : 1500;
+            fixtureClock.get().now += Duration.ofMillis(remainder).toNanos();
+            return () -> {
+                writes.incrementAndGet();
+                return new TelegramOperation.Reply("Поздний результат.");
+            };
+        }))) {
+            fixtureClock.set(fixture.timers);
+            fixture.route(example.input());
+            fixture.runNext();
+            Runnable preparation = fixture.workers.getQueue().remove();
+
+            fixture.advance(Duration.ofMillis(500));
+            fixture.runPending();
+            assertThat(fixture.messages).containsExactly(example.confirmation(), PROGRESS);
+            preparation.run(); // Результат готов ровно в момент дедлайна, таймер ещё не обработан.
+            fixture.timers.runDue();
+            fixture.runPending();
+            assertThat(writes).hasValue(0);
+            assertThat(fixture.messages).containsExactly(example.confirmation(), PROGRESS, TIMEOUT);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            /ask                                                  | Напишите вопрос после /ask.
+            /save_tool example.org/tool                            | Отправьте одну ссылку с http:// или https:// в начале. Например, /save_tool https://example.org/tool
+            /save_tool ftp://example.org/tool                      | Отправьте одну ссылку с http:// или https:// в начале. Например, /save_tool https://example.org/tool
+            /save_article https://example.org/a https://example.org/b | Отправьте одну ссылку с http:// или https:// в начале. Например, /save_article https://example.org/article
+            /save_article https:///article                         | Отправьте одну ссылку с http:// или https:// в начале. Например, /save_article https://example.org/article
+            """)
+    void rejectsInvalidArgumentsBeforeConfirming(String input, String reply) throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.route(input);
+            fixture.advance(Duration.ofMinutes(10));
+            assertThat(fixture.workers.getQueue()).isEmpty();
+            assertThat(fixture.messages).containsExactly(reply);
+        }
+    }
+
+    @Test
+    void reportsNetworkFailureAndStopsProgress() throws Exception {
+        try (Fixture fixture = new Fixture(new TelegramOperation(TelegramOperation.Command.ASK,
+                (request, argument) -> {
+                    throw new ResourceAccessException("Синтетический сетевой сбой", new IOException());
+                }))) {
+            fixture.route("/ask Где заметка?");
+            fixture.runPending();
+            fixture.advance(Duration.ofMinutes(10));
+            fixture.runPending();
+            assertThat(fixture.messages).containsExactly("Сейчас поищу.", FAILURE);
+        }
+    }
+
+    @Test
+    void skipsPreparationAndProgressThatWereStillQueuedAtTheDeadline() {
+        AtomicInteger preparations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(new TelegramOperation(TelegramOperation.Command.ASK,
+                (request, argument) -> {
+                    preparations.incrementAndGet();
+                    return () -> new TelegramOperation.Reply("Готово.");
+                }))) {
+            fixture.route("/ask Где заметка?");
+            fixture.runNext();
+            fixture.advance(Duration.ofSeconds(30)); // Сообщение о прогрессе уже поставлено в очередь.
+            assertThat(fixture.workers.getQueue()).hasSize(2);
+            fixture.advance(Duration.ofMinutes(2));
+            fixture.runPending();
+            assertThat(preparations).hasValue(0);
+            assertThat(fixture.messages).containsExactly("Сейчас поищу.", TIMEOUT);
+        }
+    }
+
+    @Test
+    void doesNotPrepareWhenTheFirstMessageFails() throws Exception {
+        AtomicInteger preparations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(new TelegramOperation(TelegramOperation.Command.ASK,
+                (request, argument) -> {
+                    preparations.incrementAndGet();
+                    return () -> new TelegramOperation.Reply("Готово.");
+                }))) {
+            fixture.sendStatus = HttpStatus.SERVICE_UNAVAILABLE;
+            fixture.route("/ask Где заметка?");
+            fixture.runPending();
+            fixture.advance(Duration.ofMinutes(10));
+            fixture.runPending();
+            assertThat(preparations).hasValue(0);
+            assertThat(fixture.messages).containsExactly("Сейчас поищу.");
+        }
+    }
+
+    @Test
+    void explainsWhenTheScenarioIsNotRegistered() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.route("/save_tool https://example.org/tool");
+            fixture.runPending();
+            assertThat(fixture.messages).containsExactly("Посмотрю, что это за инструмент.",
+                    "Сценарий пока недоступен.");
+        }
+    }
+
+    private static void awaitDespiteInterrupt(CountDownLatch release, CountDownLatch interrupted) {
+        while (true) {
+            try {
+                release.await();
+                return;
+            } catch (InterruptedException ex) {
+                interrupted.countDown();
+            }
+        }
+    }
+
+    private static CommandExample example(TelegramOperation.Command command) {
+        return switch (command) {
+            case ASK -> new CommandExample("/ask@Assistant_Bot  Где заметка?\nВ какой папке?  ",
+                    "Где заметка?\nВ какой папке?", "Сейчас поищу.");
+            case SAVE_TOOL -> new CommandExample("/save_tool https://example.org/tool",
+                    "https://example.org/tool", "Посмотрю, что это за инструмент.");
+            case SAVE_ARTICLE -> new CommandExample("/save_article HTTP://пример.рф/article",
+                    "HTTP://пример.рф/article", "Сейчас прочитаю статью.");
+        };
+    }
+
+    private record CommandExample(String input, String argument, String confirmation) {}
+
+    private static class Fixture implements AutoCloseable {
+        final ManualTimers timers = new ManualTimers();
+        final ManualWorkers workers = new ManualWorkers();
+        final List<String> messages = new ArrayList<>();
+        Runnable onSend = () -> {};
+        HttpStatus sendStatus = HttpStatus.OK;
+        private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+        private final TelegramRouter router;
+
+        Fixture(TelegramOperation... operations) {
+            this(Map.of(), operations);
+        }
+
+        Fixture(Map<String, Object> properties, TelegramOperation... operations) {
+            RestClient.Builder client = RestClient.builder().baseUrl("https://telegram.invalid");
+            MockRestServiceServer server = MockRestServiceServer.bindTo(client).build();
+            server.expect(ExpectedCount.manyTimes(), requestTo("https://telegram.invalid/sendMessage"))
+                    .andRespond(request -> {
+                        var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                        assertThat(body.path("chat_id").asLong()).isEqualTo(OWNER.chatId());
+                        messages.add(body.path("text").asText());
+                        onSend.run();
+                        return MockRestResponseCreators.withStatus(sendStatus)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .body("""
+                                        {"ok":true,"result":{"message_id":1}}
+                                        """)
+                                .createResponse(request);
+                    });
+
+            context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test-timings", properties));
+            context.getBeanFactory().setConversionService(ApplicationConversionService.getSharedInstance());
+            context.registerBean(TelegramApi.class, () -> new TelegramApi(client.build(), OWNER, JSON));
+            context.registerBean(TelegramOwner.class, () -> OWNER);
+            context.registerBean("telegramNanoTime", LongSupplier.class, () -> () -> timers.now);
+            context.registerBean("telegramOperationWorkers", ExecutorService.class, () -> workers);
+            context.registerBean("telegramOperationTimers", ScheduledThreadPoolExecutor.class, () -> timers);
+            for (TelegramOperation operation : operations) {
+                context.registerBean(operation.command().route, TelegramOperation.class, () -> operation);
+            }
+            context.register(TelegramRouter.class, TelegramOperations.class);
+            context.refresh();
+            router = context.getBean(TelegramRouter.class);
+        }
+
+        void route(String text) {
+            var update = JSON.createObjectNode();
+            var message = update.putObject("message").put("text", text);
+            message.putObject("from").put("id", OWNER.userId());
+            message.putObject("chat").put("type", "private").put("id", OWNER.chatId());
+            router.route(update, REQUEST.updateId(), "assistant_bot", timers.now);
+        }
+
+        void runNext() {
+            workers.getQueue().remove().run();
+        }
+
+        void runPending() {
+            Runnable task;
+            while ((task = workers.getQueue().poll()) != null) {
+                task.run();
+            }
+        }
+
+        void advance(Duration duration) {
+            timers.now += duration.toNanos();
+            timers.runDue();
+        }
+
+        @Override
+        public void close() {
+            context.close();
+            workers.shutdownNow();
+            timers.shutdownNow();
+        }
+    }
+
+    private static class ManualWorkers extends ThreadPoolExecutor {
+        ManualWorkers() {
+            super(0, 1, 0, SECONDS, new LinkedBlockingQueue<>());
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            getQueue().add(command);
+        }
+    }
+
+    private static class ManualTimers extends ScheduledThreadPoolExecutor {
+        private final List<Timer> scheduled = new ArrayList<>();
+        volatile long now;
+
+        ManualTimers() {
+            super(1);
+        }
+
+        @Override
+        public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            Timer timer = new Timer(command, now + unit.toNanos(delay));
+            scheduled.add(timer);
+            return timer;
+        }
+
+        void runDue() {
+            List<Timer> due = scheduled.stream()
+                    .filter(timer -> timer.deadline <= now)
+                    .sorted(Comparator.comparingLong(timer -> timer.deadline))
+                    .toList();
+            scheduled.removeAll(due);
+            due.forEach(Timer::run);
+        }
+
+        private class Timer extends FutureTask<Void> implements ScheduledFuture<Void> {
+            private final long deadline;
+
+            Timer(Runnable task, long deadline) {
+                super(task, null);
+                this.deadline = deadline;
+            }
+
+            @Override
+            public long getDelay(TimeUnit unit) {
+                return unit.convert(deadline - now, NANOSECONDS);
+            }
+
+            @Override
+            public int compareTo(Delayed other) {
+                return Long.compare(getDelay(NANOSECONDS), other.getDelay(NANOSECONDS));
+            }
+        }
+    }
+}

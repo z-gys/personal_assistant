@@ -1,8 +1,11 @@
 package ru.personalassistant.telegram;
 
+import java.util.function.LongSupplier;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClientResponseException;
@@ -13,11 +16,13 @@ class TelegramPolling implements SmartLifecycle {
 
     private final TelegramApi api;
     private final TelegramRouter router;
+    private final LongSupplier nanoTime;
     private volatile Thread worker;
 
-    TelegramPolling(TelegramApi api, TelegramRouter router) {
+    TelegramPolling(TelegramApi api, TelegramRouter router, @Qualifier("telegramNanoTime") LongSupplier nanoTime) {
         this.api = api;
         this.router = router;
+        this.nanoTime = nanoTime;
     }
 
     @Override
@@ -59,6 +64,7 @@ class TelegramPolling implements SmartLifecycle {
                     LOG.info("Опрос Telegram запущен.");
                 }
                 JsonNode updates = api.getUpdates(offset);
+                long receivedAt = nanoTime.getAsLong();
                 // Успешный запрос подтвердил предыдущий пакет. Пустой ответ позволяет
                 // снова опрашивать без offset, включая смену ряда ID после длительного простоя.
                 if (updates.isEmpty()) {
@@ -71,7 +77,7 @@ class TelegramPolling implements SmartLifecycle {
                     JsonNode id = update.path("update_id");
                     if (id.isIntegralNumber() && id.canConvertToInt() && id.intValue() > 0) {
                         long updateId = id.longValue();
-                        router.route(update, updateId, username);
+                        router.route(update, updateId, username, receivedAt);
                         offset = updateId + 1;
                     }
                 }

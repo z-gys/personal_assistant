@@ -1,17 +1,26 @@
 package ru.personalassistant.telegram;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.client.ExpectedCount.times;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withBadRequest;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
+import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.InstantSource;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -19,6 +28,8 @@ import org.springframework.core.env.StandardEnvironment;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.convention.TestBean;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.client.MockRestServiceServer;
@@ -36,10 +47,30 @@ class TelegramPollingTest {
             {"timeout":30,"allowed_updates":["message","callback_query"]}
             """;
     private static final ConcurrentLinkedQueue<Invocation> INVOCATIONS = new ConcurrentLinkedQueue<>();
+    private static final CountDownLatch OPERATION_STARTED = new CountDownLatch(1);
+    private static final CountDownLatch RELEASE_OPERATION = new CountDownLatch(1);
+    private static final CountDownLatch OFFSET_ADVANCED = new CountDownLatch(1);
+    private static final Instant DEADLINE = Instant.parse("2026-12-01T15:00:00Z");
+    private static final AtomicReference<Instant> NOW = new AtomicReference<>(DEADLINE.minusSeconds(60));
     private static MockRestServiceServer server;
+
+    @TempDir
+    static Path tempDirectory;
 
     @TestBean(enforceOverride = true)
     RestClient telegramRestClient;
+
+    @TestBean(enforceOverride = true)
+    InstantSource taskTime;
+
+    static InstantSource taskTime() {
+        return NOW::get;
+    }
+
+    @DynamicPropertySource
+    static void databasePath(DynamicPropertyRegistry registry) {
+        registry.add("assistant.sqlite.path", () -> tempDirectory.resolve("polling.sqlite3").toString());
+    }
 
     static RestClient telegramRestClient() {
         StandardEnvironment environment = new StandardEnvironment() {
@@ -49,7 +80,7 @@ class TelegramPollingTest {
             }
         };
         RestClient.Builder builder = new TelegramConfiguration().telegramRestClient(environment).mutate();
-        server = MockRestServiceServer.bindTo(builder).build();
+        server = MockRestServiceServer.bindTo(builder).ignoreExpectOrder(true).build();
 
         expect("getMe", "{}", "{\"username\":\"assistant_test_bot\"}");
         expect("getUpdates", INITIAL_POLL, "[" + String.join(",",
@@ -71,7 +102,19 @@ class TelegramPollingTest {
                   "inline_message_id":"some-inline-message","data":"ping"}}
                 """,
                 callback(23, USER_ID, CHAT_ID, "private", "probe:item-42"),
-                callback(24, USER_ID, CHAT_ID, "private", "unknown")) + "]");
+                callback(24, USER_ID, CHAT_ID, "private", "unknown"),
+                message(25, USER_ID + 1, CHAT_ID, "private", "/add_task Чужая задача"),
+                message(26, USER_ID, CHAT_ID, "private", "/add_task Подготовить демо --due 2026-12-01"),
+                message(27, USER_ID, CHAT_ID, "private", "/ask Проверка"),
+                callback(28, USER_ID + 1, CHAT_ID, "private", "complete_task:1"),
+                callback(29, USER_ID, CHAT_ID + 1, "private", "complete_task:1"),
+                callback(30, USER_ID, CHAT_ID, "supergroup", "complete_task:1"),
+                callback(31, USER_ID, CHAT_ID, "private", "complete_task:1"),
+                callback(31, USER_ID, CHAT_ID, "private", "complete_task:1"),
+                callback(32, USER_ID, CHAT_ID, "private", "complete_task:1"),
+                callback(33, USER_ID, CHAT_ID, "private", "complete_task:42"),
+                callback(34, USER_ID, CHAT_ID, "private", "complete_task:9223372036854775808"),
+                message(35, USER_ID, CHAT_ID, "private", "/add_task Сверить задачу --due 2026-12-01")) + "]");
         expect("sendMessage", """
                 {"chat_id":5000000002,"text":"Бот на связи.","reply_markup":{
                   "inline_keyboard":[[{"text":"Проверить кнопку","callback_data":"ping"}]]}}
@@ -82,9 +125,45 @@ class TelegramPollingTest {
         expect("answerCallbackQuery", """
                 {"callback_query_id":"callback-24","text":"Это действие больше недоступно."}
                 """, "true");
-        expect("getUpdates", """
-                {"timeout":30,"allowed_updates":["message","callback_query"],"offset":25}
-                """, "[]");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Добавил задачу „Подготовить демо“. Дедлайн — 01.12.2026 в 18:00 МСК.",
+                  "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №1","callback_data":"complete_task:1"}]]}}
+                """, "{\"message_id\":3}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Сейчас поищу."}
+                """, "{\"message_id\":4}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Результат проверки."}
+                """, "{\"message_id\":5}");
+        expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-31\"}", "true");
+        server.expect(requestTo(endpoint("answerCallbackQuery")))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(content().json("{\"callback_query_id\":\"callback-31\"}", JsonCompareMode.STRICT))
+                .andRespond(withBadRequest());
+        expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-32\"}", "true");
+        expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-33\"}", "true");
+        expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-34\"}", "true");
+        expect("sendMessage", "{\"chat_id\":5000000002,\"text\":\"Задача выполнена.\"}", "{\"message_id\":6}");
+        expectTaskReplyTwice("Задача уже выполнена.");
+        expectTaskReplyTwice("Задача недоступна.");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Добавил задачу „Сверить задачу“. Дедлайн — 01.12.2026 в 18:00 МСК.",
+                  "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №2","callback_data":"complete_task:2"}]]}}
+                """, "{\"message_id\":7}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Наступил срок задачи №2.\\nСверить задачу",
+                  "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №2","callback_data":"complete_task:2"}]]}}
+                """, "{\"message_id\":8}");
+        server.expect(requestTo(endpoint("getUpdates")))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(content().json("""
+                        {"timeout":30,"allowed_updates":["message","callback_query"],"offset":36}
+                        """, JsonCompareMode.STRICT))
+                .andRespond(request -> {
+                    OFFSET_ADVANCED.countDown();
+                    return withSuccess("{\"ok\":true,\"result\":[]}", MediaType.APPLICATION_JSON)
+                            .createResponse(request);
+                });
         server.expect(requestTo(endpoint("getUpdates")))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(content().json(INITIAL_POLL, JsonCompareMode.STRICT))
@@ -101,13 +180,48 @@ class TelegramPollingTest {
     }
 
     @Test
-    void pollsAndDispatchesOnlyUpdatesFromTheConfiguredPrivateChat() {
+    void pollsAndDispatchesOnlyUpdatesFromTheConfiguredPrivateChatAndRemindsAboutOpenTasks() throws Exception {
+        try {
+            assertThat(OPERATION_STARTED.await(5, SECONDS)).isTrue();
+            assertThat(OFFSET_ADVANCED.await(5, SECONDS)).isTrue();
+            NOW.set(DEADLINE);
+        } finally {
+            RELEASE_OPERATION.countDown();
+        }
         server.verify(Duration.ofSeconds(5));
         assertThat(INVOCATIONS).containsExactly(
                 new Invocation(TelegramHandler.Type.COMMAND,
                         new TelegramHandler.Request("workspace-owner", 17), "Сохранить\nдве строки"),
                 new Invocation(TelegramHandler.Type.CALLBACK,
-                        new TelegramHandler.Request("workspace-owner", 23), "item-42"));
+                        new TelegramHandler.Request("workspace-owner", 23), "item-42"),
+                new Invocation(TelegramHandler.Type.COMMAND,
+                        new TelegramHandler.Request("workspace-owner", 27), "Проверка"));
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + tempDirectory.resolve("polling.sqlite3"));
+                var statement = connection.createStatement();
+                var tasks = statement.executeQuery("""
+                        SELECT owner_id, telegram_update_id, created_at_ms, completed_at_ms,
+                               completed_telegram_update_id FROM tasks ORDER BY id
+                        """)) {
+            assertThat(tasks.next()).isTrue();
+            assertThat(tasks.getString("owner_id")).isEqualTo("workspace-owner");
+            assertThat(tasks.getLong("telegram_update_id")).isEqualTo(26);
+            assertThat(tasks.getLong("completed_at_ms")).isGreaterThanOrEqualTo(tasks.getLong("created_at_ms"));
+            assertThat(tasks.getLong("completed_telegram_update_id")).isEqualTo(31);
+            assertThat(tasks.next()).isTrue();
+            assertThat(tasks.getString("owner_id")).isEqualTo("workspace-owner");
+            assertThat(tasks.getLong("telegram_update_id")).isEqualTo(35);
+            assertThat(tasks.getObject("completed_at_ms")).isNull();
+            assertThat(tasks.next()).isFalse();
+        }
+    }
+
+    private static void expectTaskReplyTwice(String text) {
+        server.expect(times(2), requestTo(endpoint("sendMessage")))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(content().json("""
+                        {"chat_id":5000000002,"text":"%s"}
+                        """.formatted(text), JsonCompareMode.STRICT))
+                .andRespond(withSuccess("{\"ok\":true,\"result\":{}}", MediaType.APPLICATION_JSON));
     }
 
     private static void expect(String method, String request, String result) {
@@ -144,6 +258,23 @@ class TelegramPollingTest {
         @Bean
         TelegramHandler probeCallback() {
             return probe(TelegramHandler.Type.CALLBACK);
+        }
+
+        @Bean
+        TelegramOperation probeOperation() {
+            return new TelegramOperation(TelegramOperation.Command.ASK, (request, argument) -> {
+                INVOCATIONS.add(new Invocation(TelegramHandler.Type.COMMAND, request, argument));
+                OPERATION_STARTED.countDown();
+                try {
+                    if (!RELEASE_OPERATION.await(10, SECONDS)) {
+                        throw new IllegalStateException("Тест не разблокировал операцию.");
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                return () -> new TelegramOperation.Reply("Результат проверки.");
+            });
         }
 
         private TelegramHandler probe(TelegramHandler.Type type) {
