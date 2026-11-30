@@ -14,6 +14,7 @@ import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -70,6 +71,7 @@ class TelegramPollingTest {
     @DynamicPropertySource
     static void databasePath(DynamicPropertyRegistry registry) {
         registry.add("assistant.sqlite.path", () -> tempDirectory.resolve("polling.sqlite3").toString());
+        registry.add("assistant.obsidian.path", () -> tempDirectory.toString());
     }
 
     static RestClient telegramRestClient() {
@@ -105,7 +107,7 @@ class TelegramPollingTest {
                 callback(24, USER_ID, CHAT_ID, "private", "unknown"),
                 message(25, USER_ID + 1, CHAT_ID, "private", "/add_task Чужая задача"),
                 message(26, USER_ID, CHAT_ID, "private", "/add_task Подготовить демо --due 2026-12-01"),
-                message(27, USER_ID, CHAT_ID, "private", "/ask Проверка"),
+                message(27, USER_ID, CHAT_ID, "private", "/save_tool https://example.test/probe"),
                 callback(28, USER_ID + 1, CHAT_ID, "private", "complete_task:1"),
                 callback(29, USER_ID, CHAT_ID + 1, "private", "complete_task:1"),
                 callback(30, USER_ID, CHAT_ID, "supergroup", "complete_task:1"),
@@ -114,7 +116,8 @@ class TelegramPollingTest {
                 callback(32, USER_ID, CHAT_ID, "private", "complete_task:1"),
                 callback(33, USER_ID, CHAT_ID, "private", "complete_task:42"),
                 callback(34, USER_ID, CHAT_ID, "private", "complete_task:9223372036854775808"),
-                message(35, USER_ID, CHAT_ID, "private", "/add_task Сверить задачу --due 2026-12-01")) + "]");
+                message(35, USER_ID, CHAT_ID, "private", "/add_task Сверить задачу --due 2026-12-01"),
+                message(36, USER_ID, CHAT_ID, "private", "/ask Где регламент?")) + "]");
         expect("sendMessage", """
                 {"chat_id":5000000002,"text":"Бот на связи.","reply_markup":{
                   "inline_keyboard":[[{"text":"Проверить кнопку","callback_data":"ping"}]]}}
@@ -130,11 +133,21 @@ class TelegramPollingTest {
                   "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №1","callback_data":"complete_task:1"}]]}}
                 """, "{\"message_id\":3}");
         expect("sendMessage", """
-                {"chat_id":5000000002,"text":"Сейчас поищу."}
+                {"chat_id":5000000002,"text":"Посмотрю, что это за инструмент."}
                 """, "{\"message_id\":4}");
         expect("sendMessage", """
-                {"chat_id":5000000002,"text":"Результат проверки."}
+                {"chat_id":5000000002,"text":"Результат проверки.","link_preview_options":{"is_disabled":true},
+                 "entities":[{"type":"code","offset":0,"length":9}]}
                 """, "{\"message_id\":5}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Продолжение результата.","link_preview_options":{"is_disabled":true}}
+                """, "{\"message_id\":9}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Сейчас поищу."}
+                """, "{\"message_id\":10}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"В Obsidian недостаточно сведений для ответа."}
+                """, "{\"message_id\":11}");
         expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-31\"}", "true");
         server.expect(requestTo(endpoint("answerCallbackQuery")))
                 .andExpect(method(HttpMethod.POST))
@@ -157,7 +170,7 @@ class TelegramPollingTest {
         server.expect(requestTo(endpoint("getUpdates")))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(content().json("""
-                        {"timeout":30,"allowed_updates":["message","callback_query"],"offset":36}
+                        {"timeout":30,"allowed_updates":["message","callback_query"],"offset":37}
                         """, JsonCompareMode.STRICT))
                 .andRespond(request -> {
                     OFFSET_ADVANCED.countDown();
@@ -195,7 +208,7 @@ class TelegramPollingTest {
                 new Invocation(TelegramHandler.Type.CALLBACK,
                         new TelegramHandler.Request("workspace-owner", 23), "item-42"),
                 new Invocation(TelegramHandler.Type.COMMAND,
-                        new TelegramHandler.Request("workspace-owner", 27), "Проверка"));
+                        new TelegramHandler.Request("workspace-owner", 27), "https://example.test/probe"));
         try (var connection = DriverManager.getConnection("jdbc:sqlite:" + tempDirectory.resolve("polling.sqlite3"));
                 var statement = connection.createStatement();
                 var tasks = statement.executeQuery("""
@@ -262,7 +275,7 @@ class TelegramPollingTest {
 
         @Bean
         TelegramOperation probeOperation() {
-            return new TelegramOperation(TelegramOperation.Command.ASK, (request, argument) -> {
+            return new TelegramOperation(TelegramOperation.Command.SAVE_TOOL, (request, argument) -> {
                 INVOCATIONS.add(new Invocation(TelegramHandler.Type.COMMAND, request, argument));
                 OPERATION_STARTED.countDown();
                 try {
@@ -273,7 +286,8 @@ class TelegramPollingTest {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(ex);
                 }
-                return () -> new TelegramOperation.Reply("Результат проверки.");
+                return () -> new TelegramOperation.Reply("Результат проверки.", List.of(),
+                        List.of("Продолжение результата."), true, List.of(new TelegramApi.MessageEntity("code", 0, 9)));
             });
         }
 

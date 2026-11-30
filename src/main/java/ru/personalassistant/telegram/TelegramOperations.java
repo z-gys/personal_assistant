@@ -93,7 +93,10 @@ class TelegramOperations {
 
     private boolean notifyUser(TelegramOperation.Reply reply) {
         try {
-            api.sendMessage(reply.text(), reply.keyboard());
+            api.sendMessage(reply.text(), reply.keyboard(), reply.disableLinkPreview(), reply.entities());
+            for (String additional : reply.additionalMessages()) {
+                api.sendMessage(additional, List.of(), reply.disableLinkPreview(), List.of());
+            }
             return true;
         } catch (RestClientException ex) {
             if (!Thread.currentThread().isInterrupted()) {

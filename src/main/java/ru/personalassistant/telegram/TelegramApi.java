@@ -59,11 +59,22 @@ public class TelegramApi {
     }
 
     public void sendMessage(String text, List<List<InlineButton>> keyboard) {
+        sendMessage(text, keyboard, false, List.of());
+    }
+
+    void sendMessage(String text, List<List<InlineButton>> keyboard, boolean disableLinkPreview,
+            List<MessageEntity> entities) {
         Map<String, Object> request = new HashMap<>();
         request.put("chat_id", owner.chatId());
         request.put("text", text);
         if (!keyboard.isEmpty()) {
             request.put("reply_markup", Map.of("inline_keyboard", keyboard));
+        }
+        if (disableLinkPreview) {
+            request.put("link_preview_options", Map.of("is_disabled", true));
+        }
+        if (!entities.isEmpty()) {
+            request.put("entities", entities);
         }
         call("sendMessage", request);
     }
@@ -98,4 +109,6 @@ public class TelegramApi {
     }
 
     public record InlineButton(String text, @JsonProperty("callback_data") String callbackData) {}
+
+    public record MessageEntity(String type, int offset, int length) {}
 }

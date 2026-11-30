@@ -62,7 +62,17 @@ public record TelegramOperation(Command command,
         Reply publish();
     }
 
-    public record Reply(String text, List<List<TelegramApi.InlineButton>> keyboard) {
+    public record Reply(String text, List<List<TelegramApi.InlineButton>> keyboard,
+            List<String> additionalMessages, boolean disableLinkPreview, List<TelegramApi.MessageEntity> entities) {
+        public Reply {
+            additionalMessages = List.copyOf(additionalMessages);
+            entities = List.copyOf(entities);
+        }
+
+        public Reply(String text, List<List<TelegramApi.InlineButton>> keyboard) {
+            this(text, keyboard, List.of(), false, List.of());
+        }
+
         public Reply(String text) {
             this(text, List.of());
         }
