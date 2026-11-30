@@ -76,12 +76,15 @@ final class MarkdownVault {
         return notes;
     }
 
-    Note readNote(Path root, Path file) throws IOException {
-        Path relative = root.relativize(file);
-        String path = relative.toString().replace(File.separatorChar, '/');
-        String filename = file.getFileName().toString();
+    static String relativePath(Path relative) {
+        return relative.toString().replace(File.separatorChar, '/');
+    }
+
+    Note parseNote(Path relative, byte[] bytes) throws IOException {
+        String filename = relative.getFileName().toString();
         String title = filename.substring(0, filename.length() - ".md".length());
-        String content = readText(root, file).replace("\r\n", "\n").replace('\r', '\n');
+        String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+                .replace("\r\n", "\n").replace('\r', '\n');
         if (content.startsWith("\uFEFF")) {
             content = content.substring(1);
         }
@@ -91,19 +94,19 @@ final class MarkdownVault {
             Map<?, ?> properties = readProperties(frontMatter.group(1));
             if (properties != null) {
                 String source = relative.startsWith(DQF_DIRECTORY) ? originalUrl(properties) : null;
-                return new Note(path, title, source, content.substring(frontMatter.end()));
+                return new Note(title, source, content.substring(frontMatter.end()));
             }
         }
-        return new Note(path, title, null, content);
+        return new Note(title, null, content);
     }
 
-    private static String readText(Path root, Path file) throws IOException {
+    static byte[] readBytes(Path root, Path file) throws IOException {
         Path parent = file.getParent();
         if (!file.startsWith(root) || !parent.equals(parent.toRealPath())) {
             throw new IOException("Путь к заметке изменился при чтении хранилища Obsidian.");
         }
         try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(input.readAllBytes())).toString();
+            return input.readAllBytes();
         }
     }
 
@@ -141,5 +144,5 @@ final class MarkdownVault {
         return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
-    record Note(String path, String title, String originalUrl, String body) {}
+    record Note(String title, String originalUrl, String body) {}
 }

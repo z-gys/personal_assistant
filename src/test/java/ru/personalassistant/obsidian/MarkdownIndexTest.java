@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.Map;
 
@@ -96,7 +97,107 @@ class MarkdownIndexTest {
     }
 
     @Test
-    void keepsTheLastIndexWhenRebuildingFails() throws IOException {
+    void findsANoteAddedByExternalSyncAfterTheFirstSearch() throws IOException {
+        Path vault = Files.createDirectory(directory.resolve("vault"));
+
+        try (var index = new MarkdownIndex(vault.toString(), "")) {
+            assertThat(index.search("маяк", 5)).isEmpty();
+
+            Path staging = Files.writeString(directory.resolve("download.tmp"), "Маяк виден с берега.");
+            Path folder = Files.createDirectory(vault.resolve("Планы"));
+            Files.move(staging, folder.resolve("Берег.md"));
+
+            assertThat(index.search("маяк", 5)).singleElement().satisfies(hit -> {
+                assertThat(hit.fragment()).contains("Маяк виден с берега.");
+                assertThat(hit.noteUri().getQuery()).isEqualTo("vault=vault&file=Планы/Берег.md");
+            });
+        }
+    }
+
+    @Test
+    void replacesEditedAndMovedFragmentsAndDropsDeletedNotes() throws IOException {
+        Path vault = Files.createDirectory(directory.resolve("vault"));
+        Path note = write(vault, "Папка/Образец.md", "Минерал берилл хранится в каталоге.");
+        write(vault, "Другой образец.md", "Образец турмалина хранится отдельно.");
+        write(vault, "Пустая.md", "");
+        var modified = Files.getLastModifiedTime(note);
+        long originalSize = Files.size(note);
+
+        try (var index = new MarkdownIndex(vault.toString(), "")) {
+            assertThat(index.search("берилл", 5)).hasSize(1);
+
+            Files.writeString(note, "Минерал гранат хранится в каталоге.");
+            Files.setLastModifiedTime(note, modified);
+            assertThat(Files.getLastModifiedTime(note)).isEqualTo(modified);
+            assertThat(Files.size(note)).isEqualTo(originalSize);
+
+            assertThat(index.search("берилл", 5)).isEmpty();
+            assertThat(index.search("гранат", 5)).singleElement().satisfies(hit ->
+                    assertThat(hit.noteUri().getQuery()).endsWith("file=Папка/Образец.md"));
+
+            Path archive = Files.createDirectory(vault.resolve("Архив"));
+            Path moved = Files.move(note, archive.resolve("Метка.md"));
+            assertThat(index.search("гранат", 5)).singleElement().satisfies(hit ->
+                    assertThat(hit.noteUri().getQuery()).endsWith("file=Архив/Метка.md"));
+            assertThat(index.search("образец", 5)).singleElement().satisfies(hit ->
+                    assertThat(hit.notePath()).isEqualTo("Другой образец.md"));
+
+            Files.delete(moved);
+            Files.delete(archive);
+            Files.delete(vault.resolve("Пустая.md"));
+            assertThat(index.search("гранат метка", 5)).isEmpty();
+            assertThat(index.search("турмалина", 5)).hasSize(1);
+        }
+    }
+
+    @Test
+    void updatesTheOriginalUrlWhenSyncReplacesADqfCopyWithUnchangedBody() throws IOException {
+        Path vault = Files.createDirectory(directory.resolve("vault"));
+        String content = """
+                ---
+                source_url: https://wiki.example.org/dqf/%s
+                ---
+                Этап подтверждает дежурный инженер.
+                """;
+        Path note = write(vault, "Работа/DQF/Яндекс Вики/Инструкция.md", content.formatted("old"));
+
+        try (var index = new MarkdownIndex(vault.toString(), "")) {
+            var previous = index.search("дежурный", 5);
+            assertThat(previous).singleElement().satisfies(hit ->
+                    assertThat(hit.originalUri()).contains(URI.create("https://wiki.example.org/dqf/old")));
+
+            Path staging = Files.writeString(directory.resolve("sync.tmp"), content.formatted("new"));
+            Files.setLastModifiedTime(staging, Files.getLastModifiedTime(note));
+            Files.move(staging, note, StandardCopyOption.REPLACE_EXISTING);
+
+            assertThat(index.search("дежурный", 5)).singleElement().satisfies(hit -> {
+                assertThat(hit.originalUri()).contains(URI.create("https://wiki.example.org/dqf/new"));
+                assertThat(hit.fragment()).isEqualTo(previous.getFirst().fragment());
+            });
+        }
+    }
+
+    @Test
+    void rollsBackPartialUpdatesAndSearchWorksAfterTheNoteIsRestored() throws IOException {
+        Path vault = Files.createDirectory(directory.resolve("vault"));
+        String content = "Светофор показан на схеме.";
+        Path note = write(vault, "Stable.md", content);
+
+        try (var index = new MarkdownIndex(vault.toString(), "")) {
+            var previous = index.search("светофор", 5);
+            assertThat(previous).hasSize(1);
+
+            Files.write(note, new byte[] {(byte) 0xff});
+            assertThatThrownBy(() -> index.search("светофор", 5)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Не удалось обновить индекс");
+
+            Files.writeString(note, content);
+            assertThat(index.search("светофор", 5)).containsExactlyElementsOf(previous);
+        }
+    }
+
+    @Test
+    void reportsRefreshFailureAndRecoversAfterAFailedRebuild() throws IOException {
         Path vault = Files.createDirectory(directory.resolve("vault"));
         write(vault, "Stable.md", "Меридиан используется в расчёте.");
 
@@ -107,7 +208,8 @@ class MarkdownIndexTest {
 
             assertThatThrownBy(index::rebuild).isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("Не удалось построить индекс");
-            assertThat(index.search("меридиан", 5)).containsExactlyElementsOf(previous);
+            assertThatThrownBy(() -> index.search("меридиан", 5)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Не удалось обновить индекс");
 
             Files.delete(broken);
             index.rebuild();
@@ -154,8 +256,8 @@ class MarkdownIndexTest {
         Files.delete(nested.getParent());
         Files.createSymbolicLink(nested.getParent(), directory.resolve("outside"));
 
-        assertThatThrownBy(() -> reader.readNote(root, direct)).isInstanceOf(IOException.class);
-        assertThatThrownBy(() -> reader.readNote(root, nested)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> MarkdownVault.readBytes(root, direct)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> MarkdownVault.readBytes(root, nested)).isInstanceOf(IOException.class);
     }
 
     @Test
@@ -184,9 +286,9 @@ class MarkdownIndexTest {
         }
     }
 
-    private static void write(Path vault, String relativePath, String content) throws IOException {
+    private static Path write(Path vault, String relativePath, String content) throws IOException {
         Path note = vault.resolve(relativePath);
         Files.createDirectories(note.getParent());
-        Files.writeString(note, content);
+        return Files.writeString(note, content);
     }
 }
