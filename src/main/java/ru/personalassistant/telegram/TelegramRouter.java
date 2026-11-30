@@ -1,0 +1,103 @@
+package ru.personalassistant.telegram;
+
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClientException;
+
+@Component
+class TelegramRouter {
+    private static final Logger LOG = LoggerFactory.getLogger(TelegramRouter.class);
+    private static final Pattern COMMAND = Pattern.compile(
+            "/([a-z_]+)(?:@([A-Za-z0-9_]+))?(?=\\s|\\z)", Pattern.UNICODE_CHARACTER_CLASS);
+
+    private final TelegramOwner owner;
+    private final TelegramApi api;
+    private final Map<TelegramHandler.Route, TelegramHandler> handlers;
+
+    TelegramRouter(TelegramOwner owner, TelegramApi api, List<TelegramHandler> handlers) {
+        this.owner = owner;
+        this.api = api;
+        this.handlers = handlers.stream().collect(
+                Collectors.toUnmodifiableMap(TelegramHandler::route, Function.identity()));
+    }
+
+    void route(JsonNode update, long updateId, String botUsername) {
+        JsonNode message = update.path("message");
+        if (isOwnerChat(message.path("from"), message.path("chat"))) {
+            routeCommand(message.path("text").textValue(), updateId, botUsername);
+            return;
+        }
+
+        JsonNode callback = update.path("callback_query");
+        if (isOwnerChat(callback.path("from"), callback.path("message").path("chat"))) {
+            routeCallback(callback, updateId);
+        }
+    }
+
+    private boolean isOwnerChat(JsonNode sender, JsonNode chat) {
+        return "private".equals(chat.path("type").textValue())
+                && matchesId(sender.path("id"), owner.userId())
+                && matchesId(chat.path("id"), owner.chatId());
+    }
+
+    private boolean matchesId(JsonNode value, long expected) {
+        return value.isIntegralNumber() && value.canConvertToLong() && value.longValue() == expected;
+    }
+
+    private void routeCommand(String text, long updateId, String botUsername) {
+        if (text == null) {
+            return;
+        }
+        Matcher matcher = COMMAND.matcher(text);
+        if (!matcher.lookingAt()) {
+            return;
+        }
+        String addressee = matcher.group(2);
+        if (addressee != null && !botUsername.equalsIgnoreCase(addressee)) {
+            return;
+        }
+        TelegramHandler handler = handlers.get(
+                new TelegramHandler.Route(TelegramHandler.Type.COMMAND, matcher.group(1)));
+        if (handler != null) {
+            handler.handle().accept(request(updateId), text.substring(matcher.end()).strip());
+        }
+    }
+
+    private void routeCallback(JsonNode callback, long updateId) {
+        String callbackId = callback.path("id").textValue();
+        if (callbackId == null || callbackId.isEmpty()) {
+            return;
+        }
+        String data = callback.path("data").asText("");
+        int separator = data.indexOf(':');
+        String action = separator < 0 ? data : data.substring(0, separator);
+        TelegramHandler handler = handlers.get(
+                new TelegramHandler.Route(TelegramHandler.Type.CALLBACK, action));
+        try {
+            api.answerCallback(callbackId, handler == null ? "Это действие больше недоступно." : null);
+        } catch (RestClientException ex) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw ex;
+            }
+            // Повторно доставленное действие может прийти после истечения срока ответа на кнопку.
+            LOG.warn("Telegram не подтвердил ответ на нажатие кнопки.");
+        }
+        if (handler != null) {
+            String argument = separator < 0 ? "" : data.substring(separator + 1);
+            handler.handle().accept(request(updateId), argument);
+        }
+    }
+
+    private TelegramHandler.Request request(long updateId) {
+        return new TelegramHandler.Request(owner.id(), updateId);
+    }
+}
