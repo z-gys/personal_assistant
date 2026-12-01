@@ -54,6 +54,7 @@ class TelegramPollingTest {
     private static final Instant DEADLINE = Instant.parse("2026-12-01T15:00:00Z");
     private static final AtomicReference<Instant> NOW = new AtomicReference<>(DEADLINE.minusSeconds(60));
     private static MockRestServiceServer server;
+    private static MockRestServiceServer tavilyServer;
 
     @TempDir
     static Path tempDirectory;
@@ -62,10 +63,25 @@ class TelegramPollingTest {
     RestClient telegramRestClient;
 
     @TestBean(enforceOverride = true)
+    RestClient tavilyRestClient;
+
+    @TestBean(enforceOverride = true)
     InstantSource taskTime;
 
     static InstantSource taskTime() {
         return NOW::get;
+    }
+
+    static RestClient tavilyRestClient() {
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://api.tavily.com");
+        tavilyServer = MockRestServiceServer.bindTo(builder).build();
+        tavilyServer.expect(requestTo("https://api.tavily.com/search"))
+                .andExpect(method(HttpMethod.POST)).andExpect(content().json("""
+                        {"query":"Где регламент?","search_depth":"basic","auto_parameters":false,
+                         "max_results":3,"include_answer":false}
+                        """, JsonCompareMode.STRICT))
+                .andRespond(withSuccess("{\"results\":[]}", MediaType.APPLICATION_JSON));
+        return builder.build();
     }
 
     @DynamicPropertySource
@@ -146,7 +162,7 @@ class TelegramPollingTest {
                 {"chat_id":5000000002,"text":"Сейчас поищу."}
                 """, "{\"message_id\":10}");
         expect("sendMessage", """
-                {"chat_id":5000000002,"text":"В Obsidian недостаточно сведений для ответа."}
+                {"chat_id":5000000002,"text":"В Obsidian и веб-поиске недостаточно сведений для ответа."}
                 """, "{\"message_id\":11}");
         expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-31\"}", "true");
         server.expect(requestTo(endpoint("answerCallbackQuery")))
@@ -202,6 +218,7 @@ class TelegramPollingTest {
             RELEASE_OPERATION.countDown();
         }
         server.verify(Duration.ofSeconds(5));
+        tavilyServer.verify();
         assertThat(INVOCATIONS).containsExactly(
                 new Invocation(TelegramHandler.Type.COMMAND,
                         new TelegramHandler.Request("workspace-owner", 17), "Сохранить\nдве строки"),

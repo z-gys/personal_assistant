@@ -1,29 +1,40 @@
 package ru.personalassistant.model;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withServiceUnavailable;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.ClientHttpRequest;
 import org.springframework.mock.http.client.MockClientHttpRequest;
+import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.ResponseActions;
 import org.springframework.test.web.client.ResponseCreator;
@@ -32,10 +43,14 @@ import ru.personalassistant.obsidian.MarkdownIndex;
 import ru.personalassistant.telegram.TelegramApi;
 import ru.personalassistant.telegram.TelegramHandler;
 import ru.personalassistant.telegram.TelegramOperation;
+import ru.personalassistant.websearch.TavilySearch;
 
 class AskOperationTest {
     private static final String MODEL_URL = "https://model.example.test/v1";
-    private static final String INSUFFICIENT = "В Obsidian недостаточно сведений для ответа.";
+    private static final String WEB_URL = "https://api.tavily.com";
+    private static final String INSUFFICIENT = "В Obsidian и веб-поиске недостаточно сведений для ответа.";
+    private static final String RATE_LIMIT = "Лимит бесплатного веб-поиска исчерпан. Попробуйте позже.";
+    private static final String WEB_UNAVAILABLE = "Веб-поиск сейчас недоступен. Попробуйте позже.";
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     @TempDir
@@ -97,8 +112,44 @@ class AskOperationTest {
     }
 
     @Test
+    void answersFromWebResultsWhenLocalEvidenceIsInsufficient() throws IOException {
+        String question = "Как работает SQLite WAL?\nКратко, пожалуйста!";
+        Files.writeString(vault.resolve("Private.md"), "SQLite WAL упомянут в локальной заметке без объяснения.");
+        try (var fixture = new Fixture(vault)) {
+            fixture.expectCompletion().andRespond(completion("""
+                    {"status":"insufficient","answer":"Нужно объяснение.","source_ids":[]}
+                    """));
+            fixture.expectSearch(question).andRespond(webResults("""
+                    {"title":"Другой материал","content":"SQLite поддерживает транзакции.",
+                     "url":"https://unused.example.test/sqlite"},
+                    {"title":"SQLite WAL","content":"В режиме WAL изменения записываются в журнал.",
+                     "url":"https://sqlite.example.test/wal#overview"}
+                    """));
+            fixture.expectCompletion().andExpect(request -> {
+                var input = modelInput(request);
+                assertThat(input.get("question").asText()).isEqualTo(question);
+                assertThat(input.get("sources").get(1)).isEqualTo(MAPPER.readTree("""
+                        {"id":"s2","title":"SQLite WAL","text":"В режиме WAL изменения записываются в журнал."}
+                        """));
+                assertThat(input.toString()).doesNotContain("локальной заметке", "sqlite.example.test");
+            }).andRespond(completion("""
+                    {"status":"sufficient","answer":"В режиме WAL изменения записываются в журнал.",
+                     "source_ids":["s2"]}
+                    """));
+
+            assertThat(fixture.ask(question).text()).isEqualTo("""
+                    В режиме WAL изменения записываются в журнал.
+
+                    Источники
+                    1. https://sqlite.example.test/wal#overview
+                    """.stripTrailing());
+        }
+    }
+
+    @Test
     void reportsInsufficientEvidenceWithoutCallingTheModelForAnEmptySearch() {
         try (var fixture = new Fixture(vault)) {
+            fixture.expectSearch("Кто подписывает выпуск?").andRespond(webResults(""));
             assertThat(fixture.ask("Кто подписывает выпуск?").text()).isEqualTo(INSUFFICIENT);
         }
     }
@@ -110,7 +161,74 @@ class AskOperationTest {
             fixture.expectCompletion().andRespond(completion("""
                     {"status":"insufficient","answer":"В источнике не указан подписант.","source_ids":[]}
                     """));
+            fixture.expectSearch("Кто подписывает выпуск?").andRespond(webResults(""));
             assertThat(fixture.ask("Кто подписывает выпуск?").text()).isEqualTo(INSUFFICIENT);
+        }
+    }
+
+    @Test
+    void respectsTheRateLimitUntilItsBoundaryWhileLocalAnswersAndErrorsStillWork() throws IOException {
+        String question = "Как работает SQLite WAL?";
+        String localQuestion = "Где регламент?";
+        try (var fixture = new Fixture(vault)) {
+            fixture.expectSearch(question).andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS)
+                    .header(HttpHeaders.RETRY_AFTER, "5"));
+            fixture.expectSearch(question).andRespond(webResults(""));
+            fixture.expectCompletion().andRespond(completion("""
+                    {"status":"sufficient","answer":"Регламент указывает 7 дней.","source_ids":["s1"]}
+                    """));
+            fixture.expectCompletion().andRespond(completion("""
+                    {"status":"conflict","answer":"Одна версия указывает 7 дней, другая 14 дней.","source_ids":["s1","s2"]}
+                    """));
+
+            assertThat(fixture.ask(question).text()).isEqualTo(RATE_LIMIT);
+            fixture.nanoTime.set(SECONDS.toNanos(5) - 1);
+            assertThat(fixture.ask(question).text()).isEqualTo(RATE_LIMIT);
+
+            Files.writeString(vault.resolve("Guide.md"), "В регламент указан срок 7 дней.");
+            assertThat(fixture.ask(localQuestion).text()).contains("7 дней", "file=Guide.md");
+            wikiNote("Policy.md", "https://wiki.example.test/dqf/policy", "Регламент указывает срок 14 дней.");
+            assertThat(fixture.ask(localQuestion).text()).contains("7 дней", "14 дней", "file=Guide.md",
+                    "https://wiki.example.test/dqf/policy");
+            Path invalid = Files.write(vault.resolve("Invalid.md"), new byte[] {(byte) 0xff});
+            assertThatThrownBy(() -> fixture.ask(question)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Не удалось обновить индекс");
+            Files.delete(invalid);
+
+            fixture.nanoTime.set(SECONDS.toNanos(5));
+            assertThat(fixture.ask(question).text()).isEqualTo(INSUFFICIENT);
+        }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"0", "-3", "Wed, 21 Oct 2015 07:28:00 GMT"})
+    void aRateLimitWithoutPositiveSecondsAllowsTheNextCommand(String retryAfter) {
+        String question = "Как работает SQLite WAL?";
+        try (var fixture = new Fixture(vault)) {
+            var limited = withStatus(HttpStatus.TOO_MANY_REQUESTS);
+            if (retryAfter != null) {
+                limited.header(HttpHeaders.RETRY_AFTER, retryAfter);
+            }
+            fixture.expectSearch(question).andRespond(limited);
+            fixture.expectSearch(question).andRespond(webResults(""));
+
+            assertThat(fixture.ask(question).text()).isEqualTo(RATE_LIMIT);
+            assertThat(fixture.ask(question).text()).isEqualTo(INSUFFICIENT);
+        }
+    }
+
+    @Test
+    void reportsTransportHttpAndJsonFailuresWithoutAutomaticRetries() {
+        String question = "Как работает SQLite WAL?";
+        try (var fixture = new Fixture(vault)) {
+            fixture.expectSearch(question).andRespond(withServiceUnavailable());
+            fixture.expectSearch(question).andRespond(withException(new SocketTimeoutException("synthetic timeout")));
+            fixture.expectSearch(question).andRespond(withSuccess("{broken", MediaType.APPLICATION_JSON));
+
+            for (int attempt = 0; attempt < 3; attempt++) {
+                assertThat(fixture.ask(question).text()).isEqualTo(WEB_UNAVAILABLE);
+            }
         }
     }
 
@@ -192,13 +310,22 @@ class AskOperationTest {
         return withSuccess(body.toString(), MediaType.APPLICATION_JSON);
     }
 
+    private static ResponseCreator webResults(String entries) {
+        return withSuccess("{\"results\":[" + entries + "]}", MediaType.APPLICATION_JSON);
+    }
+
     private static class Fixture implements AutoCloseable {
         private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
         private final MockRestServiceServer server;
+        private final MockRestServiceServer webServer;
+        private final AtomicLong nanoTime = new AtomicLong();
 
         Fixture(Path vault) {
             RestClient.Builder builder = RestClient.builder();
             server = MockRestServiceServer.bindTo(builder).build();
+            RestClient.Builder webClient = RestClient.builder().baseUrl(WEB_URL);
+            webServer = MockRestServiceServer.bindTo(webClient).build();
+            var webSearch = new TavilySearch(webClient.build(), MAPPER, nanoTime::get);
             var environment = new StandardEnvironment() {
                 @Override
                 public Map<String, Object> getSystemEnvironment() {
@@ -210,6 +337,7 @@ class AskOperationTest {
                     "assistant.obsidian.path", vault.toString(), "assistant.obsidian.vault-name", "Test Vault")));
             context.registerBean(ObjectMapper.class, () -> MAPPER);
             context.registerBean(LanguageModel.class, () -> new LanguageModel(api, MAPPER));
+            context.registerBean(TavilySearch.class, () -> webSearch);
             context.register(MarkdownIndex.class);
             context.scan("ru.personalassistant.ask");
             context.refresh();
@@ -218,6 +346,14 @@ class AskOperationTest {
         ResponseActions expectCompletion() {
             return server.expect(requestTo(MODEL_URL + "/chat/completions"))
                     .andExpect(jsonPath("$.response_format.type").value("json_object"));
+        }
+
+        ResponseActions expectSearch(String question) {
+            var body = MAPPER.createObjectNode().put("query", question).put("search_depth", "basic")
+                    .put("auto_parameters", false).put("max_results", 3).put("include_answer", false);
+            return webServer.expect(requestTo(WEB_URL + "/search"))
+                    .andExpect(header("X-Tavily-Access-Mode", "keyless"))
+                    .andExpect(content().json(body.toString(), JsonCompareMode.STRICT));
         }
 
         TelegramOperation.Reply ask(String question) {
@@ -230,6 +366,7 @@ class AskOperationTest {
         public void close() {
             try (context) {
                 server.verify();
+                webServer.verify();
             }
         }
     }

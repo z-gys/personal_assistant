@@ -24,11 +24,12 @@ import ru.personalassistant.obsidian.MarkdownIndex;
 import ru.personalassistant.telegram.TelegramApi;
 import ru.personalassistant.telegram.TelegramOperation;
 import ru.personalassistant.telegram.TelegramOperation.Reply;
+import ru.personalassistant.websearch.TavilySearch;
 
 @Configuration(proxyBeanMethods = false)
 class AskConfiguration {
     private static final int MAX_FRAGMENTS = 6;
-    private static final String INSUFFICIENT = "В Obsidian недостаточно сведений для ответа.";
+    private static final String INSUFFICIENT = "В Obsidian и веб-поиске недостаточно сведений для ответа.";
     private static final String SOURCES_HEADING = "Источники\n";
     private static final Pattern EXPLICIT_LINK =
             Pattern.compile("(?i)(?:[a-z][a-z0-9+.-]*://|\\b(?:(?:mailto|tg|ton|tonsite):|www\\.))");
@@ -58,12 +59,15 @@ class AskConfiguration {
 
     private final MarkdownIndex index;
     private final LanguageModel model;
+    private final TavilySearch webSearch;
     private final ObjectMapper mapper;
     private final ObjectNode schema;
 
-    AskConfiguration(MarkdownIndex index, LanguageModel model, ObjectMapper mapper) throws JsonProcessingException {
+    AskConfiguration(MarkdownIndex index, LanguageModel model, TavilySearch webSearch, ObjectMapper mapper)
+            throws JsonProcessingException {
         this.index = index;
         this.model = model;
+        this.webSearch = webSearch;
         this.mapper = mapper;
         this.schema = mapper.readValue(RESPONSE_SCHEMA, ObjectNode.class);
     }
@@ -71,25 +75,44 @@ class AskConfiguration {
     @Bean
     TelegramOperation askOperation() {
         return new TelegramOperation(TelegramOperation.Command.ASK, (request, question) -> {
-            Reply reply = findLocalAnswer(question).orElseGet(() -> new Reply(INSUFFICIENT));
+            var localSources = index.search(question, MAX_FRAGMENTS).stream()
+                    .map(hit -> new Source(null, hit.fragment(), hit.originalUri().orElse(hit.noteUri())))
+                    .toList();
+            Reply reply = answerFrom(question, localSources).orElseGet(() -> answerFromWeb(question));
             return () -> reply;
         });
     }
 
-    private Optional<Reply> findLocalAnswer(String question) {
-        var hits = index.search(question, MAX_FRAGMENTS);
-        if (hits.isEmpty()) {
+    private Reply answerFromWeb(String question) {
+        List<TavilySearch.Result> results;
+        try {
+            results = webSearch.search(question);
+        } catch (TavilySearch.Failure failure) {
+            return new Reply(switch (failure.reason()) {
+                case RATE_LIMIT -> "Лимит бесплатного веб-поиска исчерпан. Попробуйте позже.";
+                case UNAVAILABLE -> "Веб-поиск сейчас недоступен. Попробуйте позже.";
+            });
+        }
+        var sources = results.stream().map(result -> new Source(result.title(), result.content(), result.url())).toList();
+        return answerFrom(question, sources).orElseGet(() -> new Reply(INSUFFICIENT));
+    }
+
+    private Optional<Reply> answerFrom(String question, List<Source> sources) {
+        if (sources.isEmpty()) {
             return Optional.empty();
         }
 
         var input = mapper.createObjectNode().put("question", question);
         var snippets = input.putArray("sources");
-        Map<String, MarkdownIndex.Hit> sourcesById = new HashMap<>();
-        for (int i = 0; i < hits.size(); i++) {
-            var hit = hits.get(i);
+        Map<String, Source> sourcesById = new HashMap<>();
+        for (int i = 0; i < sources.size(); i++) {
+            Source source = sources.get(i);
             String id = "s" + (i + 1);
-            snippets.addObject().put("id", id).put("text", hit.fragment());
-            sourcesById.put(id, hit);
+            var snippet = snippets.addObject().put("id", id).put("text", source.text());
+            if (source.title() != null) {
+                snippet.put("title", source.title());
+            }
+            sourcesById.put(id, source);
         }
 
         JsonNode result = model.structured(INSTRUCTIONS, input.toString(), schema);
@@ -105,12 +128,15 @@ class AskConfiguration {
         SequencedSet<URI> links = new LinkedHashSet<>();
         List<String> citedFragments = new ArrayList<>();
         for (JsonNode sourceId : sourceIds) {
-            MarkdownIndex.Hit hit = sourcesById.get(sourceId.asText());
-            if (hit == null) {
+            Source source = sourcesById.get(sourceId.asText());
+            if (source == null) {
                 throw invalidAnswer();
             }
-            links.add(hit.originalUri().orElse(hit.noteUri()));
-            citedFragments.add(hit.fragment());
+            links.add(source.url());
+            citedFragments.add(source.text());
+            if (source.title() != null) {
+                citedFragments.add(source.title());
+            }
         }
         String text = result.get("answer").asText().strip();
         if (links.size() < ("conflict".equals(status) ? 2 : 1) || text.isEmpty()
@@ -164,4 +190,6 @@ class AskConfiguration {
     private static IllegalStateException invalidAnswer() {
         return new IllegalStateException("Модель вернула ответ с некорректным текстом или идентификаторами источников.");
     }
+
+    private record Source(String title, String text, URI url) {}
 }
