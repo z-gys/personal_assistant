@@ -9,6 +9,8 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import ru.personalassistant.http.HttpLink;
+
 public record TelegramOperation(Command command,
         BiFunction<TelegramHandler.Request, String, PreparedResult> prepare) {
 
@@ -39,6 +41,10 @@ public record TelegramOperation(Command command,
                 return !argument.isBlank();
             }
             try {
+                if (this == SAVE_TOOL) {
+                    HttpLink.normalize(argument);
+                    return true;
+                }
                 URI uri = URI.create(argument);
                 return ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
                         && !uri.toURL().getHost().isEmpty();

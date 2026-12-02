@@ -123,7 +123,7 @@ class TelegramPollingTest {
                 callback(24, USER_ID, CHAT_ID, "private", "unknown"),
                 message(25, USER_ID + 1, CHAT_ID, "private", "/add_task Чужая задача"),
                 message(26, USER_ID, CHAT_ID, "private", "/add_task Подготовить демо --due 2026-12-01"),
-                message(27, USER_ID, CHAT_ID, "private", "/save_tool https://example.test/probe"),
+                message(27, USER_ID, CHAT_ID, "private", "/save_article https://example.test/probe"),
                 callback(28, USER_ID + 1, CHAT_ID, "private", "complete_task:1"),
                 callback(29, USER_ID, CHAT_ID + 1, "private", "complete_task:1"),
                 callback(30, USER_ID, CHAT_ID, "supergroup", "complete_task:1"),
@@ -149,7 +149,7 @@ class TelegramPollingTest {
                   "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №1","callback_data":"complete_task:1"}]]}}
                 """, "{\"message_id\":3}");
         expect("sendMessage", """
-                {"chat_id":5000000002,"text":"Посмотрю, что это за инструмент."}
+                {"chat_id":5000000002,"text":"Сейчас прочитаю статью."}
                 """, "{\"message_id\":4}");
         expect("sendMessage", """
                 {"chat_id":5000000002,"text":"Результат проверки.","link_preview_options":{"is_disabled":true},
@@ -292,7 +292,7 @@ class TelegramPollingTest {
 
         @Bean
         TelegramOperation probeOperation() {
-            return new TelegramOperation(TelegramOperation.Command.SAVE_TOOL, (request, argument) -> {
+            return new TelegramOperation(TelegramOperation.Command.SAVE_ARTICLE, (request, argument) -> {
                 INVOCATIONS.add(new Invocation(TelegramHandler.Type.COMMAND, request, argument));
                 OPERATION_STARTED.countDown();
                 try {

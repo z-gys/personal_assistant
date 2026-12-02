@@ -4,8 +4,12 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import static ru.personalassistant.model.SaveToolFixture.description;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -27,6 +31,7 @@ import java.util.function.LongSupplier;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -43,6 +48,7 @@ import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.response.MockRestResponseCreators;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import ru.personalassistant.model.SaveToolFixture;
 
 @ExtendWith(OutputCaptureExtension.class)
 class TelegramOperationsTest {
@@ -142,6 +148,53 @@ class TelegramOperationsTest {
             assertThat(writes).hasValue(0);
             assertThat(fixture.messages).doesNotContain("Поздний результат.").last().isEqualTo(TIMEOUT);
             assertThat(fixture.messages.stream().filter(TIMEOUT::equals)).hasSize(1);
+        }
+    }
+
+    @Test
+    void savesThroughTheRouterOnlyWhenTheDescriptionArrivesBeforeTheDeadline(@TempDir Path vault) throws Exception {
+        String old = "# Полезные ссылки\n";
+        Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), old);
+        String url = "https://example.test/tool";
+        String command = "/save_tool " + url;
+        var started = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+
+        try (var tool = new SaveToolFixture(vault);
+                var telegram = new Fixture(Map.of("telegram.operations.link-timeout", "PT1S"), tool.operation())) {
+            tool.expectSource(url).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
+            tool.expectSource(url).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
+            var result = description("Проверяет резервные копии.");
+            tool.expectDescription().andRespond(request -> {
+                started.countDown();
+                awaitDespiteInterrupt(release, interrupted);
+                return result.createResponse(request);
+            });
+            tool.expectDescription().andRespond(result);
+
+            telegram.route(command);
+            telegram.runNext();
+            assertThat(telegram.messages).containsExactly("Посмотрю, что это за инструмент.");
+            Thread preparation = Thread.startVirtualThread(telegram.workers.getQueue().remove());
+            try {
+                assertThat(started.await(5, SECONDS)).isTrue();
+                telegram.advance(Duration.ofSeconds(1));
+                telegram.runPending();
+                assertThat(telegram.messages).endsWith(TIMEOUT);
+                assertThat(interrupted.await(5, SECONDS)).isTrue();
+            } finally {
+                release.countDown();
+                assertThat(preparation.join(Duration.ofSeconds(5))).isTrue();
+            }
+            assertThat(Files.readString(note)).isEqualTo(old);
+            assertThat(telegram.messages).hasSize(2);
+
+            telegram.route(command);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith("Посмотрю, что это за инструмент.",
+                    "Добавил инструмент в «Полезные ссылки».");
+            assertThat(Files.readString(note)).contains("- <" + url + "> — Проверяет резервные копии.");
         }
     }
 
