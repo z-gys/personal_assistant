@@ -14,21 +14,28 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.error.YAMLException;
 
 final class MarkdownVault {
+    private static final Logger LOG = LoggerFactory.getLogger(MarkdownVault.class);
     static final Path DQF_DIRECTORY = Path.of("Работа", "DQF", "Яндекс Вики");
+    static final Path MEETING_DIRECTORY = Path.of("Работа", "Встречи");
+    static final Path TRANSCRIPT_DIRECTORY = MEETING_DIRECTORY.resolve("raw");
     private static final String PROPERTY_OPEN = "---[ \\t]*";
     private static final String PROPERTY_CLOSE = "(?:---|\\.\\.\\.)[ \\t]*";
     private static final Pattern HEADER_OPEN = Pattern.compile("\\uFEFF?" + PROPERTY_OPEN);
@@ -134,7 +141,7 @@ final class MarkdownVault {
         }
     }
 
-    private static String markdownText(byte[] bytes) throws IOException {
+    static String markdownText(byte[] bytes) throws IOException {
         String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
                 .replace("\r\n", "\n").replace('\r', '\n');
         return content.startsWith("\uFEFF") ? content.substring(1) : content;
@@ -142,6 +149,34 @@ final class MarkdownVault {
 
     static String escapeInline(String text) {
         return MARKDOWN.matcher(text).replaceAll(match -> Matcher.quoteReplacement("\\" + match.group()));
+    }
+
+    static StagedNote stageNote(Path directory, String markdown) throws IOException {
+        // Обычное создание файла применяет права и ACL каталога как для других заметок.
+        var note = new StagedNote(Files.createFile(directory.resolve(".assistant-note-" + UUID.randomUUID() + ".tmp")));
+        try {
+            Files.writeString(note.file(), markdown, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+            return note;
+        } catch (IOException | RuntimeException ex) {
+            note.close();
+            throw ex;
+        }
+    }
+
+    record StagedNote(Path file) implements AutoCloseable {
+        void publish(Path target) throws IOException {
+            // Жёсткая ссылка публикует полностью записанный файл одним действием.
+            Files.createLink(target, file);
+        }
+
+        @Override
+        public void close() {
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException ex) {
+                LOG.warn("Не удалось удалить временный файл заметки ({}).", ex.getClass().getSimpleName());
+            }
+        }
     }
 
     static byte[] readBytes(Path root, Path file) throws IOException {

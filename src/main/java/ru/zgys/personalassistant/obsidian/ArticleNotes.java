@@ -1,7 +1,6 @@
 package ru.zgys.personalassistant.obsidian;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
-import static java.nio.file.StandardOpenOption.WRITE;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -10,19 +9,14 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.UUID;
 import java.util.regex.Pattern;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import ru.zgys.personalassistant.http.HttpLink;
 
 @Component
 public final class ArticleNotes {
-    private static final Logger LOG = LoggerFactory.getLogger(ArticleNotes.class);
-    private static final Path TRANSCRIPTS = Path.of("Работа", "Встречи", "raw");
     private static final Pattern UNSAFE_FILENAME = Pattern.compile("[\\\\/:*?\"<>|#^\\[\\]]+");
     private static final Pattern FILENAME_EDGES = Pattern.compile("^[. ]+|[. ]+$");
     private static final int MAX_FILENAME_CODE_POINTS = 60;
@@ -123,7 +117,8 @@ public final class ArticleNotes {
     }
 
     private static boolean isArticleSection(Path relative) {
-        return !relative.startsWith(MarkdownVault.DQF_DIRECTORY) && !relative.startsWith(TRANSCRIPTS);
+        return !relative.startsWith(MarkdownVault.DQF_DIRECTORY)
+                && !relative.startsWith(MarkdownVault.TRANSCRIPT_DIRECTORY);
     }
 
     private static String filename(String title) {
@@ -145,10 +140,7 @@ public final class ArticleNotes {
 
     private static void writeNote(Path directory, String basename, String markdown, Runnable beforeWrite)
             throws IOException {
-        // Обычное создание файла применяет права и ACL каталога как для других заметок.
-        Path temp = Files.createFile(directory.resolve(".assistant-article-" + UUID.randomUUID() + ".tmp"));
-        try {
-            Files.writeString(temp, markdown, WRITE, NOFOLLOW_LINKS);
+        try (var note = MarkdownVault.stageNote(directory, markdown)) {
             if (!isExistingDirectory(directory)) {
                 throw new SectionUnavailable();
             }
@@ -156,20 +148,13 @@ public final class ArticleNotes {
             for (int attempt = 1; attempt <= MAX_FILENAME_ATTEMPTS; attempt++) {
                 String suffix = attempt == 1 ? "" : " (" + attempt + ")";
                 try {
-                    // Ссылка публикует полностью записанный файл одним действием и не заменяет чужую заметку.
-                    Files.createLink(directory.resolve(basename + suffix + ".md"), temp);
+                    note.publish(directory.resolve(basename + suffix + ".md"));
                     return;
                 } catch (FileAlreadyExistsException ex) {
                     // Одноимённая заметка сохраняется, для статьи пробуем следующее имя.
                 }
             }
             throw new IOException("Не удалось подобрать свободное имя заметки статьи.");
-        } finally {
-            try {
-                Files.deleteIfExists(temp);
-            } catch (IOException ex) {
-                LOG.warn("Не удалось удалить временный файл статьи ({}).", ex.getClass().getSimpleName());
-            }
         }
     }
 }

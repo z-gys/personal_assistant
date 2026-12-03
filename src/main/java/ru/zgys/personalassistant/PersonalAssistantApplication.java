@@ -29,4 +29,11 @@ public class PersonalAssistantApplication {
         scheduler.setThreadNamePrefix("task-reminder-");
         return scheduler;
     }
+
+    @Bean
+    ThreadPoolTaskScheduler meetingImportScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("meeting-import-");
+        return scheduler;
+    }
 }
