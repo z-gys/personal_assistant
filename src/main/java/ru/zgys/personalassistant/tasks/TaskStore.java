@@ -153,7 +153,7 @@ public class TaskStore {
         }
     }
 
-    List<OpenTask> openTasks(String ownerId) {
+    public List<OpenTask> openTasks(String ownerId) {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT id, text, due_at_ms FROM tasks WHERE owner_id = ? AND completed_at_ms IS NULL
                 ORDER BY created_at_ms, id
@@ -252,7 +252,7 @@ public class TaskStore {
 
     enum Completion { COMPLETED, ALREADY_COMPLETED, UNAVAILABLE }
 
-    record OpenTask(long id, String text, Instant dueAt) {}
+    public record OpenTask(long id, String text, Instant dueAt) {}
 
     record Reminder(long taskId, String text) {}
 

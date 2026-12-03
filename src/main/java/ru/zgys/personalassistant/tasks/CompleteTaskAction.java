@@ -9,7 +9,7 @@ import ru.zgys.personalassistant.telegram.TelegramApi;
 import ru.zgys.personalassistant.telegram.TelegramHandler;
 
 @Configuration(proxyBeanMethods = false)
-class CompleteTaskAction {
+public class CompleteTaskAction {
     private static final String ACTION = "complete_task";
     private static final Pattern TASK_ID = Pattern.compile("[1-9][0-9]{0,18}");
 
@@ -29,7 +29,7 @@ class CompleteTaskAction {
                 });
     }
 
-    static TelegramApi.InlineButton button(long taskId) {
+    public static TelegramApi.InlineButton button(long taskId) {
         return new TelegramApi.InlineButton("Закрыть №" + taskId, ACTION + ":" + taskId);
     }
 

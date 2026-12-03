@@ -136,7 +136,10 @@ class TelegramPollingTest {
                 callback(33, USER_ID, CHAT_ID, "private", "complete_task:42"),
                 callback(34, USER_ID, CHAT_ID, "private", "complete_task:9223372036854775808"),
                 message(35, USER_ID, CHAT_ID, "private", "/add_task Сверить задачу --due 2026-12-01"),
-                message(36, USER_ID, CHAT_ID, "private", "/ask Где регламент?")) + "]");
+                message(36, USER_ID, CHAT_ID, "private", "/ask Где регламент?"),
+                message(37, USER_ID + 1, CHAT_ID, "private", "/summary"),
+                message(38, USER_ID, CHAT_ID, "private", "/summary завтра"),
+                message(39, USER_ID, CHAT_ID, "private", "/summary@Assistant_Test_Bot")) + "]");
         expect("sendMessage", """
                 {"chat_id":5000000002,"text":"Бот на связи.","reply_markup":{
                   "inline_keyboard":[[{"text":"Проверить кнопку","callback_data":"ping"}]]}}
@@ -186,10 +189,18 @@ class TelegramPollingTest {
                 {"chat_id":5000000002,"text":"Наступил срок задачи №2.\\nСверить задачу",
                   "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №2","callback_data":"complete_task:2"}]]}}
                 """, "{\"message_id\":8}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Отправьте /summary без аргументов."}
+                """, "{\"message_id\":12}");
+        expect("sendMessage", """
+                {"chat_id":5000000002,
+                 "text":"Бриф на 01.12.2026\\n\\nОткрытые задачи\\n\\n№2 Сверить задачу\\nДедлайн — 01.12.2026 в 18:00 МСК.",
+                 "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №2","callback_data":"complete_task:2"}]]}}
+                """, "{\"message_id\":13}");
         server.expect(requestTo(endpoint("getUpdates")))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(content().json("""
-                        {"timeout":30,"allowed_updates":["message","callback_query"],"offset":37}
+                        {"timeout":30,"allowed_updates":["message","callback_query"],"offset":40}
                         """, JsonCompareMode.STRICT))
                 .andRespond(request -> {
                     OFFSET_ADVANCED.countDown();
