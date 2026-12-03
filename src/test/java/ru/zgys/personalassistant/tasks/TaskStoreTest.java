@@ -10,6 +10,8 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 
@@ -77,6 +79,31 @@ class TaskStoreTest {
                     ? new CompletionStamp(COMPLETED_AT, 13) : new CompletionStamp(secondTime, 14);
             assertThat(completion(database, taskId)).isEqualTo(expected);
         }
+    }
+
+    @Test
+    void migratedDatabaseKeepsMeetingTasksInTheSameListAndPreservesClosureOnRetry() throws Exception {
+        Path database = directory.resolve("tasks.sqlite3");
+        createSession13Database(database);
+        var store = new TaskStore(database.toString());
+        UUID importId = UUID.randomUUID();
+        List<String> actions = List.of("Подготовить демо.", "Сверить список.");
+
+        store.addFromMeeting(OWNER, importId, actions, CREATED_AT);
+        var open = store.openTasks(OWNER);
+        assertThat(open).extracting(TaskStore.OpenTask::text)
+                .containsExactly("Задача из сессии 13", "Подготовить демо.", "Сверить список.");
+        long closedId = open.get(1).id();
+        assertThat(store.completeFromTelegram(OWNER, closedId, 73, COMPLETED_AT)).isEqualTo(COMPLETED);
+
+        var restarted = new TaskStore(database.toString());
+        restarted.addFromMeeting(OWNER, importId, actions, COMPLETED_AT);
+        restarted.addFromMeeting("other-owner", importId, actions, COMPLETED_AT);
+        assertThat(restarted.openTasks(OWNER)).containsExactly(open.getFirst(), open.getLast());
+        assertThat(restarted.openTasks("other-owner")).extracting(TaskStore.OpenTask::text).containsExactlyElementsOf(actions);
+        assertThat(restarted.completeFromTelegram(OWNER, closedId, 74, COMPLETED_AT.plusSeconds(5)))
+                .isEqualTo(ALREADY_COMPLETED);
+        assertThat(completion(database, closedId)).isEqualTo(new CompletionStamp(COMPLETED_AT, 73));
     }
 
     private void createSession13Database(Path database) throws SQLException {

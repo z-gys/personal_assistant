@@ -1,6 +1,7 @@
 package ru.zgys.personalassistant.meetings;
 
 import java.io.IOException;
+import java.time.InstantSource;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -10,8 +11,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import ru.zgys.personalassistant.meetings.MeetingExtraction.Agreement;
+import ru.zgys.personalassistant.meetings.MeetingExtraction.OwnerAction;
 import ru.zgys.personalassistant.meetings.MeetingImportStore.PreparedMeeting;
 import ru.zgys.personalassistant.obsidian.MeetingFiles;
+import ru.zgys.personalassistant.tasks.TaskStore;
 
 @Component
 class MeetingImport implements Runnable {
@@ -21,14 +24,18 @@ class MeetingImport implements Runnable {
     private final MeetingFiles files;
     private final MeetingImportStore store;
     private final MeetingExtraction extraction;
+    private final TaskStore tasks;
+    private final InstantSource taskTime;
     private Map<String, MeetingFiles.Version> observed = Map.of();
 
     MeetingImport(@Value("${OWNER_ID:}") String ownerId, MeetingFiles files, MeetingImportStore store,
-            MeetingExtraction extraction) {
+            MeetingExtraction extraction, TaskStore tasks, InstantSource taskTime) {
         this.ownerId = ownerId.strip();
         this.files = files;
         this.store = store;
         this.extraction = extraction;
+        this.tasks = tasks;
+        this.taskTime = taskTime;
     }
 
     @Override
@@ -85,6 +92,8 @@ class MeetingImport implements Runnable {
                         summary.agreements().stream().map(Agreement::text).toList());
                 files.publish(meeting.id(), note);
             }
+            var actions = meeting.summary().ownerActions().stream().map(OwnerAction::task).toList();
+            tasks.addFromMeeting(ownerId, meeting.id(), actions, taskTime.instant());
             store.markPublished(ownerId, meeting.id());
         } catch (IOException | RuntimeException ex) {
             LOG.warn("Не удалось завершить публикацию итогов встречи ({}).", ex.getClass().getSimpleName());

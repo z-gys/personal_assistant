@@ -1,11 +1,13 @@
 package ru.zgys.personalassistant.tasks;
 
 import java.io.IOException;
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
@@ -13,7 +15,7 @@ import org.sqlite.SQLiteDataSource;
 import ru.zgys.personalassistant.storage.SqliteFile;
 
 @Repository
-class TaskStore {
+public class TaskStore {
     private final SQLiteDataSource dataSource;
 
     TaskStore(@Value("${assistant.sqlite.path:data/personal-assistant.sqlite3}") String configuredPath)
@@ -33,33 +35,65 @@ class TaskStore {
                         completed_at_ms INTEGER,
                         completed_telegram_update_id INTEGER,
                         first_reminded_at_ms INTEGER,
+                        meeting_import_id TEXT,
+                        meeting_action_index INTEGER,
                         UNIQUE (owner_id, telegram_update_id)
                     )
                     """);
-            boolean hasCompletionColumns;
-            try (var result = statement.executeQuery("""
-                    SELECT name FROM pragma_table_info('tasks') WHERE name = 'completed_at_ms'
-                    """)) {
-                hasCompletionColumns = result.next();
-            }
-            if (!hasCompletionColumns) {
+            if (!hasColumn(connection, "completed_at_ms")) {
                 statement.executeUpdate("ALTER TABLE tasks ADD COLUMN completed_at_ms INTEGER");
                 statement.executeUpdate("ALTER TABLE tasks ADD COLUMN completed_telegram_update_id INTEGER");
             }
-            boolean hasReminderColumn;
-            try (var result = statement.executeQuery("""
-                    SELECT name FROM pragma_table_info('tasks') WHERE name = 'first_reminded_at_ms'
-                    """)) {
-                hasReminderColumn = result.next();
-            }
-            if (!hasReminderColumn) {
+            if (!hasColumn(connection, "first_reminded_at_ms")) {
                 statement.executeUpdate("ALTER TABLE tasks ADD COLUMN first_reminded_at_ms INTEGER");
+            }
+            if (!hasColumn(connection, "meeting_import_id")) {
+                statement.executeUpdate("ALTER TABLE tasks ADD COLUMN meeting_import_id TEXT");
+                statement.executeUpdate("ALTER TABLE tasks ADD COLUMN meeting_action_index INTEGER");
             }
             statement.executeUpdate("""
                     CREATE INDEX IF NOT EXISTS tasks_due_for_reminder ON tasks (owner_id, due_at_ms, id)
                     WHERE due_at_ms IS NOT NULL AND completed_at_ms IS NULL AND first_reminded_at_ms IS NULL
                     """);
+            statement.executeUpdate("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS tasks_meeting_action
+                    ON tasks (owner_id, meeting_import_id, meeting_action_index)
+                    """);
             connection.commit();
+        }
+    }
+
+    private static boolean hasColumn(Connection connection, String name) throws SQLException {
+        try (var statement = connection.prepareStatement("SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?")) {
+            statement.setString(1, name);
+            try (var result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    public void addFromMeeting(String ownerId, UUID importId, List<String> actions, Instant createdAt) {
+        if (actions.isEmpty()) {
+            return;
+        }
+        try (var connection = dataSource.getConnection(); var insert = connection.prepareStatement("""
+                INSERT INTO tasks (owner_id, source, text, created_at_ms, meeting_import_id, meeting_action_index)
+                VALUES (?, 'meeting', ?, ?, ?, ?)
+                ON CONFLICT (owner_id, meeting_import_id, meeting_action_index) DO NOTHING
+                """)) {
+            connection.setAutoCommit(false);
+            for (int i = 0; i < actions.size(); i++) {
+                insert.setString(1, ownerId);
+                insert.setString(2, actions.get(i));
+                insert.setLong(3, createdAt.toEpochMilli());
+                insert.setString(4, importId.toString());
+                insert.setInt(5, i);
+                insert.addBatch();
+            }
+            insert.executeBatch();
+            connection.commit();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Не удалось сохранить задачи из встречи в SQLite.", ex);
         }
     }
 
