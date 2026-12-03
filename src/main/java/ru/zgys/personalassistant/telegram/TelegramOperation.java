@@ -1,7 +1,5 @@
 package ru.zgys.personalassistant.telegram;
 
-import java.net.MalformedURLException;
-import java.net.URI;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -41,14 +39,9 @@ public record TelegramOperation(Command command,
                 return !argument.isBlank();
             }
             try {
-                if (this == SAVE_TOOL) {
-                    HttpLink.normalize(argument);
-                    return true;
-                }
-                URI uri = URI.create(argument);
-                return ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
-                        && !uri.toURL().getHost().isEmpty();
-            } catch (IllegalArgumentException | MalformedURLException ex) {
+                HttpLink.normalize(argument);
+                return true;
+            } catch (IllegalArgumentException ex) {
                 return false;
             }
         }

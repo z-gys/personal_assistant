@@ -54,14 +54,14 @@ class ToolLinkConfiguration {
     @Bean
     TelegramOperation saveToolOperation(ToolLinks links, LanguageModel model, ObjectMapper mapper,
             @Qualifier("linkRestClient") RestClient client) throws JsonProcessingException {
-        var source = new ToolSource(client);
+        var source = new LinkSource(client);
         var schema = mapper.readValue(SCHEMA, ObjectNode.class);
         return new TelegramOperation(TelegramOperation.Command.SAVE_TOOL, (request, argument) -> {
             URI url = HttpLink.normalize(argument);
             if (links.alreadySaved(url, request.updateId())) {
                 return () -> ALREADY_SAVED;
             }
-            var evidence = source.read(url);
+            var evidence = source.readTool(url);
             if (evidence.isEmpty()) {
                 return () -> SOURCE_UNAVAILABLE;
             }

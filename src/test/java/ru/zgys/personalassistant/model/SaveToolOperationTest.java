@@ -7,7 +7,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withResourceNotFound;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
-import static ru.zgys.personalassistant.model.SaveToolFixture.description;
+import static ru.zgys.personalassistant.model.LinkOperationFixture.description;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -35,13 +35,13 @@ class SaveToolOperationTest {
     @Test
     void savesADescriptionFromTheLandingPageOnlyWhenPublishing() throws IOException {
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), EXISTING);
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             fixture.expectSource(LANDING).andRespond(withSuccess("""
                     <html><title>Archivist</title><body><main>
                     <p>Archivist verifies backup integrity &amp; reports missing files.</p>
                     <script>ignore-this-script</script></main></body></html>
                     """, MediaType.TEXT_HTML));
-            fixture.expectDescription().andExpect(request -> {
+            fixture.expectCompletion().andExpect(request -> {
                 var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
                 assertThat(body.at("/messages/1/content").asText())
                         .contains("Archivist verifies backup integrity & reports missing files.")
@@ -74,7 +74,7 @@ class SaveToolOperationTest {
                 [tool]: https://example.test/Tool?edition=2#docs
                 """;
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), old);
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             assertThat(prepare(fixture, 42, "HTTPS://EXAMPLE.TEST/Tool?edition=2#docs").publish().text())
                     .isEqualTo("Инструмент уже сохранён.");
             assertThat(prepare(fixture, 43, "https://example.test/Another").publish().text())
@@ -88,12 +88,12 @@ class SaveToolOperationTest {
     @Test
     void describesTheReadmeOfAGitHubRepository() throws IOException {
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), EXISTING);
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             fixture.expectSource("https://api.github.com/repos/example/Archivist/readme")
                     .andExpect(header("Accept", "application/vnd.github.raw+json"))
                     .andRespond(withSuccess("# Archivist\nChecks backup integrity.",
                             MediaType.parseMediaType("application/vnd.github.raw+json; charset=utf-8")));
-            fixture.expectDescription().andExpect(request -> {
+            fixture.expectCompletion().andExpect(request -> {
                 var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
                 assertThat(body.at("/messages/1/content").asText()).contains("Checks backup integrity.");
             }).andRespond(description("Проверяет целостность резервных копий."));
@@ -108,16 +108,16 @@ class SaveToolOperationTest {
     @Test
     void ignoresADeliveredUpdateAfterRestartEvenIfItsLinkWasEdited() throws IOException {
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), EXISTING);
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             fixture.expectSource(LANDING).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
-            fixture.expectDescription().andRespond(description("Проверяет резервные копии."));
+            fixture.expectCompletion().andRespond(description("Проверяет резервные копии."));
             assertThat(prepare(fixture, 42, LANDING).publish().text())
                     .isEqualTo("Добавил инструмент в «Полезные ссылки».");
         }
 
         String edited = Files.readString(note).replace(LANDING, LANDING + "-new");
         Files.writeString(note, edited);
-        try (var restarted = new SaveToolFixture(vault)) {
+        try (var restarted = new LinkOperationFixture(vault)) {
             assertThat(prepare(restarted, 42, LANDING).publish().text()).isEqualTo("Инструмент уже сохранён.");
             assertThat(Files.readString(note)).isEqualTo(edited);
         }
@@ -126,7 +126,7 @@ class SaveToolOperationTest {
     @Test
     void waitsForAnotherCommandWhenTheSourceIsUnavailable() throws IOException {
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), EXISTING);
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             fixture.expectSource(LANDING).andRespond(withResourceNotFound());
             fixture.expectSource(LANDING).andRespond(withException(new IOException("source offline")));
             fixture.expectSource(LANDING).andRespond(withSuccess("<script>no content</script>", MediaType.TEXT_HTML));
@@ -141,11 +141,11 @@ class SaveToolOperationTest {
     @Test
     void leavesTheNoteIntactWhenTheModelCannotDescribeTheTool() throws IOException {
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), EXISTING);
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             fixture.expectSource(LANDING).andRespond(withSuccess("Archivist", MediaType.TEXT_PLAIN));
             fixture.expectSource(LANDING).andRespond(withSuccess("Archivist", MediaType.TEXT_PLAIN));
-            fixture.expectDescription().andRespond(description(" "));
-            fixture.expectDescription().andRespond(description("Смотрите https://example.test/other-tool."));
+            fixture.expectCompletion().andRespond(description(" "));
+            fixture.expectCompletion().andRespond(description("Смотрите https://example.test/other-tool."));
             assertThatThrownBy(() -> prepare(fixture, 42, LANDING)).isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> prepare(fixture, 43, LANDING)).isInstanceOf(IllegalStateException.class);
             assertThat(Files.readString(note)).isEqualTo(EXISTING);
@@ -156,11 +156,11 @@ class SaveToolOperationTest {
     void followsAQueryOnlyRedirectOnAnInternationalDomainAndKeepsTheOriginalLink() throws IOException {
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), EXISTING);
         String base = "https://xn--e1afmkfd.xn--p1ai/docs/Tool";
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             fixture.expectSource(base + "?edition=1").andRespond(withStatus(HttpStatus.FOUND)
                     .header(HttpHeaders.LOCATION, "?edition=2"));
             fixture.expectSource(base + "?edition=2").andRespond(withSuccess("Archivist", MediaType.TEXT_PLAIN));
-            fixture.expectDescription().andRespond(description("Проверяет резервные копии."));
+            fixture.expectCompletion().andRespond(description("Проверяет резервные копии."));
 
             var reply = prepare(fixture, 42, "HTTPS://ПРИМЕР.РФ/docs/Tool?edition=1#about").publish();
             assertThat(reply.text()).isEqualTo("Добавил инструмент в «Полезные ссылки».");
@@ -172,17 +172,17 @@ class SaveToolOperationTest {
     void doesNotWriteAnEntryThatWouldBeHiddenInsideAnUnfinishedMarkdownBlock() throws IOException {
         String unfinished = EXISTING + "\n```text\nкоманда\n";
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), unfinished);
-        try (var fixture = new SaveToolFixture(vault)) {
+        try (var fixture = new LinkOperationFixture(vault)) {
             fixture.expectSource(LANDING).andRespond(withSuccess("Archivist", MediaType.TEXT_PLAIN));
-            fixture.expectDescription().andRespond(description("Проверяет резервные копии."));
+            fixture.expectCompletion().andRespond(description("Проверяет резервные копии."));
             var prepared = prepare(fixture, 42, LANDING);
             assertThatThrownBy(prepared::publish).isInstanceOf(IllegalStateException.class);
             assertThat(Files.readString(note)).isEqualTo(unfinished);
         }
     }
 
-    private static TelegramOperation.PreparedResult prepare(SaveToolFixture fixture, long updateId, String url) {
-        var operation = fixture.operation();
+    private static TelegramOperation.PreparedResult prepare(LinkOperationFixture fixture, long updateId, String url) {
+        var operation = fixture.operation(TelegramOperation.Command.SAVE_TOOL);
         assertThat(operation.command()).isEqualTo(TelegramOperation.Command.SAVE_TOOL);
         return operation.prepare().apply(new TelegramHandler.Request("owner", updateId), url);
     }

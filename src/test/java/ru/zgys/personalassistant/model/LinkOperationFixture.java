@@ -18,7 +18,7 @@ import org.springframework.web.client.DefaultResponseErrorHandler;
 import org.springframework.web.client.RestClient;
 import ru.zgys.personalassistant.telegram.TelegramOperation;
 
-public final class SaveToolFixture implements AutoCloseable {
+public final class LinkOperationFixture implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String MODEL = "https://model.example.test/v1";
 
@@ -26,7 +26,7 @@ public final class SaveToolFixture implements AutoCloseable {
     private final MockRestServiceServer source;
     private final MockRestServiceServer model;
 
-    public SaveToolFixture(Path vault) {
+    public LinkOperationFixture(Path vault) {
         RestClient.Builder sourceClient = RestClient.builder();
         source = MockRestServiceServer.bindTo(sourceClient).build();
         RestClient.Builder modelClient = RestClient.builder();
@@ -44,23 +44,27 @@ public final class SaveToolFixture implements AutoCloseable {
         context.refresh();
     }
 
-    public TelegramOperation operation() {
-        return context.getBean(TelegramOperation.class);
+    public TelegramOperation operation(TelegramOperation.Command command) {
+        return context.getBeansOfType(TelegramOperation.class).values().stream()
+                .filter(operation -> operation.command() == command).findFirst().orElseThrow();
     }
 
     public ResponseActions expectSource(String url) {
         return source.expect(MockRestRequestMatchers.requestTo(url));
     }
 
-    public ResponseActions expectDescription() {
+    public ResponseActions expectCompletion() {
         return model.expect(MockRestRequestMatchers.requestTo(MODEL + "/chat/completions"));
     }
 
     public static ResponseCreator description(String value) {
-        var description = JSON.createObjectNode().put("description", value);
+        return completion(JSON.createObjectNode().put("description", value).toString());
+    }
+
+    public static ResponseCreator completion(String value) {
         var completion = JSON.createObjectNode();
         completion.putArray("choices").addObject().put("finish_reason", "stop")
-                .putObject("message").put("role", "assistant").put("content", description.toString());
+                .putObject("message").put("role", "assistant").put("content", value);
         return MockRestResponseCreators.withSuccess(completion.toString(), MediaType.APPLICATION_JSON);
     }
 

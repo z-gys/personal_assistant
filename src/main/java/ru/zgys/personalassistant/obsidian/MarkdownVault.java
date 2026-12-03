@@ -1,7 +1,10 @@
 package ru.zgys.personalassistant.obsidian;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
@@ -16,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.yaml.snakeyaml.LoaderOptions;
@@ -24,9 +28,14 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.error.YAMLException;
 
 final class MarkdownVault {
-    private static final Path DQF_DIRECTORY = Path.of("Работа", "DQF", "Яндекс Вики");
+    static final Path DQF_DIRECTORY = Path.of("Работа", "DQF", "Яндекс Вики");
+    private static final String PROPERTY_OPEN = "---[ \\t]*";
+    private static final String PROPERTY_CLOSE = "(?:---|\\.\\.\\.)[ \\t]*";
+    private static final Pattern HEADER_OPEN = Pattern.compile("\\uFEFF?" + PROPERTY_OPEN);
+    private static final Pattern HEADER_CLOSE = Pattern.compile(PROPERTY_CLOSE);
     private static final Pattern FRONT_MATTER =
-            Pattern.compile("(?ms)\\A---[ \\t]*\\n(.*?)^(?:---|\\.\\.\\.)[ \\t]*(?:\\n|\\z)");
+            Pattern.compile("(?ms)\\A" + PROPERTY_OPEN + "\\n(.*?)^" + PROPERTY_CLOSE + "(?:\\n|\\z)");
+    private static final Pattern MARKDOWN = Pattern.compile("[\\\\`*_{}\\[\\]<>~|]");
 
     private final Path configuredPath;
     private final String vaultName;
@@ -56,12 +65,22 @@ final class MarkdownVault {
     }
 
     List<Path> notes(Path root) throws IOException {
+        return listing(root).notes();
+    }
+
+    Listing listing(Path root) throws IOException {
         List<Path> notes = new ArrayList<>();
+        List<Path> directories = new ArrayList<>();
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attrs) {
-                return !directory.equals(root) && directory.getFileName().toString().startsWith(".")
-                        ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                if (!directory.equals(root)) {
+                    if (directory.getFileName().toString().startsWith(".")) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    directories.add(directory);
+                }
+                return FileVisitResult.CONTINUE;
             }
 
             @Override
@@ -73,7 +92,7 @@ final class MarkdownVault {
                 return FileVisitResult.CONTINUE;
             }
         });
-        return notes;
+        return new Listing(notes, directories);
     }
 
     static String relativePath(Path relative) {
@@ -83,11 +102,7 @@ final class MarkdownVault {
     Note parseNote(Path relative, byte[] bytes) throws IOException {
         String filename = relative.getFileName().toString();
         String title = filename.substring(0, filename.length() - ".md".length());
-        String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
-                .replace("\r\n", "\n").replace('\r', '\n');
-        if (content.startsWith("\uFEFF")) {
-            content = content.substring(1);
-        }
+        String content = markdownText(bytes);
 
         var frontMatter = FRONT_MATTER.matcher(content);
         if (frontMatter.find()) {
@@ -100,14 +115,47 @@ final class MarkdownVault {
         return new Note(title, null, content);
     }
 
+    Map<?, ?> properties(Path root, Path file) throws IOException {
+        try (var reader = new BufferedReader(new InputStreamReader(openMarkdown(root, file), StandardCharsets.UTF_8))) {
+            String first = reader.readLine();
+            if (first == null || !HEADER_OPEN.matcher(first).matches()) {
+                return Map.of();
+            }
+            var frontMatter = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (HEADER_CLOSE.matcher(line).matches()) {
+                    Map<?, ?> properties = readProperties(frontMatter.toString());
+                    return properties == null ? Map.of() : properties;
+                }
+                frontMatter.append(line).append('\n');
+            }
+            return Map.of();
+        }
+    }
+
+    private static String markdownText(byte[] bytes) throws IOException {
+        String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+                .replace("\r\n", "\n").replace('\r', '\n');
+        return content.startsWith("\uFEFF") ? content.substring(1) : content;
+    }
+
+    static String escapeInline(String text) {
+        return MARKDOWN.matcher(text).replaceAll(match -> Matcher.quoteReplacement("\\" + match.group()));
+    }
+
     static byte[] readBytes(Path root, Path file) throws IOException {
+        try (var input = openMarkdown(root, file)) {
+            return input.readAllBytes();
+        }
+    }
+
+    private static InputStream openMarkdown(Path root, Path file) throws IOException {
         Path parent = file.getParent();
         if (!file.startsWith(root) || !parent.equals(parent.toRealPath())) {
             throw new IOException("Путь к заметке изменился при чтении хранилища Obsidian.");
         }
-        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            return input.readAllBytes();
-        }
+        return Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS);
     }
 
     private Map<?, ?> readProperties(String frontMatter) {
@@ -145,4 +193,6 @@ final class MarkdownVault {
     }
 
     record Note(String title, String originalUrl, String body) {}
+
+    record Listing(List<Path> notes, List<Path> directories) {}
 }

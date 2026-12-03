@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Comparator;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -14,7 +15,7 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import ru.zgys.personalassistant.http.HttpLink;
 
-final class ToolSource {
+final class LinkSource {
     private static final int MAX_BYTES = 512 * 1024;
     private static final int MAX_EVIDENCE = 12_000;
     private static final int MAX_REDIRECTS = 5;
@@ -26,23 +27,29 @@ final class ToolSource {
 
     private final RestClient client;
 
-    ToolSource(RestClient client) {
+    LinkSource(RestClient client) {
         this.client = client;
     }
 
-    Optional<String> read(URI url) {
+    Optional<String> readTool(URI url) {
         URI readme = readmeUrl(url);
-        URI target = readme == null ? withoutFragment(url) : readme;
-        boolean github = readme != null;
+        return read(readme == null ? withoutFragment(url) : readme, readme == null ? Kind.TOOL : Kind.README);
+    }
+
+    Optional<String> readArticle(URI url) {
+        return read(withoutFragment(url), Kind.ARTICLE);
+    }
+
+    private Optional<String> read(URI target, Kind kind) {
         try {
             for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-                Page page = fetch(target, github);
+                Page page = fetch(target, kind);
                 if (page.location() == null) {
                     return Optional.ofNullable(page.text());
                 }
                 URI next = withoutFragment(HttpLink.normalize(URIUtils.resolve(target, page.location()).toString()));
                 if (("https".equals(target.getScheme()) && !"https".equals(next.getScheme()))
-                        || (github && !GITHUB_API.equals(next.getHost()))) {
+                        || (kind == Kind.README && !GITHUB_API.equals(next.getHost()))) {
                     return Optional.empty();
                 }
                 target = next;
@@ -53,9 +60,9 @@ final class ToolSource {
         return Optional.empty();
     }
 
-    private Page fetch(URI target, boolean github) {
+    private Page fetch(URI target, Kind kind) {
         var request = client.get().uri(target);
-        if (github) {
+        if (kind == Kind.README) {
             request.accept(README);
         }
         return request.exchange((sent, response) -> {
@@ -68,12 +75,12 @@ final class ToolSource {
             }
             MediaType type = response.getHeaders().getContentType();
             boolean plainText = type != null && (MediaType.TEXT_PLAIN.includes(type) || MARKDOWN.includes(type)
-                    || (github && README.includes(type)));
-            if (!plainText && (github || (type != null && !MediaType.TEXT_HTML.includes(type)
+                    || (kind == Kind.README && README.includes(type)));
+            if (!plainText && (kind == Kind.README || (type != null && !MediaType.TEXT_HTML.includes(type)
                     && !MediaType.APPLICATION_XHTML_XML.includes(type)))) {
                 return EMPTY;
             }
-            String text = extractText(response.getBody().readNBytes(MAX_BYTES), type, plainText).strip();
+            String text = extractText(response.getBody().readNBytes(MAX_BYTES), type, plainText, kind).strip();
             if (text.isEmpty()) {
                 return EMPTY;
             }
@@ -100,17 +107,27 @@ final class ToolSource {
         return URI.create("https://" + GITHUB_API + "/repos/" + repository + "/readme");
     }
 
-    private static String extractText(byte[] bytes, MediaType type, boolean plainText) throws IOException {
+    private static String extractText(byte[] bytes, MediaType type, boolean plainText, Kind kind) throws IOException {
         var charset = type == null ? null : type.getCharset();
         if (plainText) {
             return new String(bytes, charset == null ? StandardCharsets.UTF_8 : charset);
         }
         var html = Jsoup.parse(new ByteArrayInputStream(bytes), charset == null ? null : charset.name(), "");
         html.select("script, style, nav, footer, [hidden]").remove();
+        if (kind == Kind.ARTICLE) {
+            html.select("aside, form, noscript, template").remove();
+            var main = html.selectFirst("main, [role=main]");
+            var content = main == null ? html.body() : main;
+            String text = content.select("article").stream().map(element -> element.text())
+                    .max(Comparator.comparingInt(String::length)).orElseGet(content::text);
+            return text.isBlank() ? "" : html.title() + "\n" + text;
+        }
         String description = html.select("meta[name=description], meta[property=og:description]").attr("content");
         String body = html.body().text();
         return description.isBlank() && body.isBlank() ? "" : String.join("\n", html.title(), description, body);
     }
+
+    private enum Kind { TOOL, README, ARTICLE }
 
     private record Page(URI location, String text) {}
 }

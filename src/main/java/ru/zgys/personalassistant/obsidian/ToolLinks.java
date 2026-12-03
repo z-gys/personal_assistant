@@ -14,7 +14,6 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.util.Arrays;
 import java.util.Objects;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.commonmark.node.AbstractVisitor;
@@ -31,7 +30,6 @@ import ru.zgys.personalassistant.http.HttpLink;
 public final class ToolLinks {
     private static final String NOTE = "Полезные ссылки.md";
     private static final int MAX_WRITE_ATTEMPTS = 3;
-    private static final Pattern MARKDOWN = Pattern.compile("[\\\\`*_{}\\[\\]<>~|]");
     private static final Pattern BARE_LINK = Pattern.compile("(?i)\\bhttps?://[^\\s<>\"`]+",
             Pattern.UNICODE_CHARACTER_CLASS);
     private static final Pattern TRAILING_PUNCTUATION = Pattern.compile("[.,;!]+$");
@@ -91,8 +89,7 @@ public final class ToolLinks {
         String lineEnding = existing.contains("\r\n") ? "\r\n" : "\n";
         String separator = existing.isEmpty() || existing.endsWith(lineEnding + lineEnding) ? ""
                 : existing.endsWith(lineEnding) ? lineEnding : lineEnding + lineEnding;
-        String escaped = MARKDOWN.matcher(description)
-                .replaceAll(match -> Matcher.quoteReplacement("\\" + match.group()));
+        String escaped = MarkdownVault.escapeInline(description);
         String entry = "- <" + url.toASCIIString() + "> — " + escaped + " " + marker + lineEnding;
         String updated = existing + separator + entry;
         var added = search(updated, url, marker);

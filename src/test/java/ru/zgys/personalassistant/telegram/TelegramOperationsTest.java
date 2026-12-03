@@ -5,7 +5,8 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
-import static ru.zgys.personalassistant.model.SaveToolFixture.description;
+import static ru.zgys.personalassistant.model.LinkOperationFixture.completion;
+import static ru.zgys.personalassistant.model.LinkOperationFixture.description;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -48,7 +49,7 @@ import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.response.MockRestResponseCreators;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
-import ru.zgys.personalassistant.model.SaveToolFixture;
+import ru.zgys.personalassistant.model.LinkOperationFixture;
 
 @ExtendWith(OutputCaptureExtension.class)
 class TelegramOperationsTest {
@@ -161,17 +162,18 @@ class TelegramOperationsTest {
         var interrupted = new CountDownLatch(1);
         var release = new CountDownLatch(1);
 
-        try (var tool = new SaveToolFixture(vault);
-                var telegram = new Fixture(Map.of("telegram.operations.link-timeout", "PT1S"), tool.operation())) {
+        try (var tool = new LinkOperationFixture(vault);
+                var telegram = new Fixture(Map.of("telegram.operations.link-timeout", "PT1S"),
+                        tool.operation(TelegramOperation.Command.SAVE_TOOL))) {
             tool.expectSource(url).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
             tool.expectSource(url).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
             var result = description("Проверяет резервные копии.");
-            tool.expectDescription().andRespond(request -> {
+            tool.expectCompletion().andRespond(request -> {
                 started.countDown();
                 awaitDespiteInterrupt(release, interrupted);
                 return result.createResponse(request);
             });
-            tool.expectDescription().andRespond(result);
+            tool.expectCompletion().andRespond(result);
 
             telegram.route(command);
             telegram.runNext();
@@ -195,6 +197,54 @@ class TelegramOperationsTest {
             assertThat(telegram.messages).endsWith("Посмотрю, что это за инструмент.",
                     "Добавил инструмент в «Полезные ссылки».");
             assertThat(Files.readString(note)).contains("- <" + url + "> — Проверяет резервные копии.");
+        }
+    }
+
+    @Test
+    void savesAnArticleThroughTelegramOnlyIfTheSummaryArrivesBeforeTheDeadline(@TempDir Path vault) throws Exception {
+        Path section = Files.createDirectory(vault.resolve("Разработка"));
+        String url = "https://example.test/article";
+        String command = "/save_article " + url;
+        var started = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+
+        try (var article = new LinkOperationFixture(vault);
+                var telegram = new Fixture(Map.of("telegram.operations.link-timeout", "PT1S"),
+                        article.operation(TelegramOperation.Command.SAVE_ARTICLE))) {
+            article.expectSource(url).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
+            article.expectSource(url).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
+            var result = completion("""
+                    {"status":"selected","section_id":"s1","title":"Проверка копий",
+                     "key_points":["Проверяйте резервные копии."]}
+                    """);
+            article.expectCompletion().andRespond(request -> {
+                started.countDown();
+                awaitDespiteInterrupt(release, interrupted);
+                return result.createResponse(request);
+            });
+            article.expectCompletion().andRespond(result);
+
+            telegram.route(command);
+            telegram.runNext();
+            assertThat(telegram.messages).containsExactly("Сейчас прочитаю статью.");
+            Thread preparation = Thread.startVirtualThread(telegram.workers.getQueue().remove());
+            try {
+                assertThat(started.await(5, SECONDS)).isTrue();
+                telegram.advance(Duration.ofSeconds(1));
+                telegram.runPending();
+                assertThat(interrupted.await(5, SECONDS)).isTrue();
+            } finally {
+                release.countDown();
+                assertThat(preparation.join(Duration.ofSeconds(5))).isTrue();
+            }
+            assertThat(telegram.messages).containsExactly("Сейчас прочитаю статью.", TIMEOUT);
+            assertThat(section).isEmptyDirectory();
+
+            telegram.route(command);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith("Сейчас прочитаю статью.", "Сохранил статью в Obsidian.");
+            assertThat(section.resolve("Проверка копий.md")).isRegularFile();
         }
     }
 

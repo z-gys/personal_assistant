@@ -68,6 +68,9 @@ class TelegramPollingTest {
     @TestBean(enforceOverride = true)
     InstantSource taskTime;
 
+    @TestBean(enforceOverride = true)
+    TelegramOperation saveArticleOperation;
+
     static InstantSource taskTime() {
         return NOW::get;
     }
@@ -278,6 +281,23 @@ class TelegramPollingTest {
                 """.formatted(updateId, updateId, userId, data, chatId, chatType);
     }
 
+    static TelegramOperation saveArticleOperation() {
+        return new TelegramOperation(TelegramOperation.Command.SAVE_ARTICLE, (request, argument) -> {
+            INVOCATIONS.add(new Invocation(TelegramHandler.Type.COMMAND, request, argument));
+            OPERATION_STARTED.countDown();
+            try {
+                if (!RELEASE_OPERATION.await(10, SECONDS)) {
+                    throw new IllegalStateException("Тест не разблокировал операцию.");
+                }
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(ex);
+            }
+            return () -> new TelegramOperation.Reply("Результат проверки.", List.of(),
+                    List.of("Продолжение результата."), true, List.of(new TelegramApi.MessageEntity("code", 0, 9)));
+        });
+    }
+
     @TestConfiguration(proxyBeanMethods = false)
     static class ProbeHandlers {
         @Bean
@@ -288,24 +308,6 @@ class TelegramPollingTest {
         @Bean
         TelegramHandler probeCallback() {
             return probe(TelegramHandler.Type.CALLBACK);
-        }
-
-        @Bean
-        TelegramOperation probeOperation() {
-            return new TelegramOperation(TelegramOperation.Command.SAVE_ARTICLE, (request, argument) -> {
-                INVOCATIONS.add(new Invocation(TelegramHandler.Type.COMMAND, request, argument));
-                OPERATION_STARTED.countDown();
-                try {
-                    if (!RELEASE_OPERATION.await(10, SECONDS)) {
-                        throw new IllegalStateException("Тест не разблокировал операцию.");
-                    }
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException(ex);
-                }
-                return () -> new TelegramOperation.Reply("Результат проверки.", List.of(),
-                        List.of("Продолжение результата."), true, List.of(new TelegramApi.MessageEntity("code", 0, 9)));
-            });
         }
 
         private TelegramHandler probe(TelegramHandler.Type type) {
