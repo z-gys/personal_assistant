@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
@@ -52,7 +53,8 @@ public final class ArticleNotes {
         }
     }
 
-    public synchronized boolean saveIfNew(String url, long updateId, String section, String title, List<String> points) {
+    public synchronized boolean saveIfNew(String url, long updateId, String section, String title, List<String> points,
+            Runnable beforeWrite) {
         try {
             Path root = vault.root();
             if (alreadySaved(root, HttpLink.normalize(url).toString(), updateId)) {
@@ -61,14 +63,40 @@ public final class ArticleNotes {
             Path relative = Path.of(section).normalize();
             Path directory = root.resolve(relative);
             if (relative.isAbsolute() || !directory.startsWith(root) || directory.equals(root)
-                    || !isArticleSection(relative) || !directory.equals(directory.toRealPath())
-                    || !Files.isDirectory(directory, NOFOLLOW_LINKS)) {
-                throw new IOException("Раздел Obsidian изменился до сохранения статьи.");
+                    || !isArticleSection(relative) || !isExistingDirectory(directory)) {
+                throw new SectionUnavailable();
             }
-            writeNote(directory, filename(title), markdown(url, updateId, title, points));
+            try {
+                writeNote(directory, filename(title), markdown(url, updateId, title, points), beforeWrite);
+            } catch (NoSuchFileException ex) {
+                if (!isExistingDirectory(directory)) {
+                    throw new SectionUnavailable();
+                }
+                throw ex;
+            }
             return true;
         } catch (IOException ex) {
             throw new UncheckedIOException(ex);
+        }
+    }
+
+    private static boolean isExistingDirectory(Path directory) throws IOException {
+        if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) {
+            return false;
+        }
+        try {
+            return directory.equals(directory.toRealPath());
+        } catch (IOException ex) {
+            if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) {
+                return false;
+            }
+            throw ex;
+        }
+    }
+
+    public static final class SectionUnavailable extends UncheckedIOException {
+        private SectionUnavailable() {
+            super(new IOException("Раздел Obsidian изменился до сохранения статьи."));
         }
     }
 
@@ -115,11 +143,16 @@ public final class ArticleNotes {
         return note.toString();
     }
 
-    private static void writeNote(Path directory, String basename, String markdown) throws IOException {
+    private static void writeNote(Path directory, String basename, String markdown, Runnable beforeWrite)
+            throws IOException {
         // Обычное создание файла применяет права и ACL каталога как для других заметок.
         Path temp = Files.createFile(directory.resolve(".assistant-article-" + UUID.randomUUID() + ".tmp"));
         try {
             Files.writeString(temp, markdown, WRITE, NOFOLLOW_LINKS);
+            if (!isExistingDirectory(directory)) {
+                throw new SectionUnavailable();
+            }
+            beforeWrite.run();
             for (int attempt = 1; attempt <= MAX_FILENAME_ATTEMPTS; attempt++) {
                 String suffix = attempt == 1 ? "" : " (" + attempt + ")";
                 try {

@@ -42,7 +42,7 @@ class TelegramRouter {
 
         JsonNode callback = update.path("callback_query");
         if (isOwnerChat(callback.path("from"), callback.path("message").path("chat"))) {
-            routeCallback(callback, updateId);
+            routeCallback(callback, updateId, receivedAt);
         }
     }
 
@@ -80,7 +80,7 @@ class TelegramRouter {
         }
     }
 
-    private void routeCallback(JsonNode callback, long updateId) {
+    private void routeCallback(JsonNode callback, long updateId, long receivedAt) {
         String callbackId = callback.path("id").textValue();
         if (callbackId == null || callbackId.isEmpty()) {
             return;
@@ -90,8 +90,10 @@ class TelegramRouter {
         String action = separator < 0 ? data : data.substring(0, separator);
         TelegramHandler handler = handlers.get(
                 new TelegramHandler.Route(TelegramHandler.Type.CALLBACK, action));
+        TelegramOperation.Callback operation = operations.callback(action);
         try {
-            api.answerCallback(callbackId, handler == null ? "Это действие больше недоступно." : null);
+            api.answerCallback(callbackId,
+                    handler == null && operation == null ? "Это действие больше недоступно." : null);
         } catch (RestClientException ex) {
             if (Thread.currentThread().isInterrupted()) {
                 throw ex;
@@ -99,8 +101,10 @@ class TelegramRouter {
             // Повторно доставленное действие может прийти после истечения срока ответа на кнопку.
             LOG.warn("Telegram не подтвердил ответ на нажатие кнопки.");
         }
-        if (handler != null) {
-            String argument = separator < 0 ? "" : data.substring(separator + 1);
+        String argument = separator < 0 ? "" : data.substring(separator + 1);
+        if (operation != null) {
+            operations.startLinkCallback(operation, request(updateId), argument, receivedAt);
+        } else if (handler != null) {
             handler.handle().accept(request(updateId), argument);
         }
     }

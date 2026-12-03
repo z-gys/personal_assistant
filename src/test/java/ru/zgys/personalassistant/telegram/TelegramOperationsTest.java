@@ -1,5 +1,6 @@
 package ru.zgys.personalassistant.telegram;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -11,6 +12,7 @@ import static ru.zgys.personalassistant.model.LinkOperationFixture.description;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -29,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -53,12 +56,187 @@ import ru.zgys.personalassistant.model.LinkOperationFixture;
 
 @ExtendWith(OutputCaptureExtension.class)
 class TelegramOperationsTest {
+    private static final String ARTICLE_URL = "https://example.test/article";
     private static final String PROGRESS = "Ещё работаю над запросом.";
     private static final String TIMEOUT = "Не удалось получить результат вовремя. Попробуйте ещё раз.";
     private static final String FAILURE = "Не удалось выполнить запрос. Попробуйте позже.";
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final TelegramOwner OWNER = new TelegramOwner("owner", 101, 202);
     private static final TelegramHandler.Request REQUEST = new TelegramHandler.Request("owner", 42);
+
+    @Test
+    void offersASectionAndSavesTheDraftAfterRestart(@TempDir Path temp) throws Exception {
+        Path vault = Files.createDirectory(temp.resolve("vault"));
+        Path section = Files.createDirectory(vault.resolve("Разработка"));
+        Path database = temp.resolve("assistant.sqlite3");
+        String confirmation;
+        try (var article = new LinkOperationFixture(vault, database);
+                var telegram = new Fixture(article)) {
+            expectAmbiguousArticle(article);
+            telegram.route("/save_article " + ARTICLE_URL);
+            telegram.runPending();
+            assertThat(telegram.messages).containsExactly("Сейчас прочитаю статью.",
+                    "Сохранить статью в раздел „Разработка“?");
+            assertThat(section).isEmptyDirectory();
+            assertThat(database).isRegularFile();
+            confirmation = telegram.button("Сохранить в „Разработка“");
+        }
+
+        try (var article = new LinkOperationFixture(vault, database);
+                var telegram = new Fixture(article)) {
+            telegram.route("/save_article " + ARTICLE_URL);
+            telegram.runPending();
+            assertThat(telegram.button("Сохранить в „Разработка“")).isEqualTo(confirmation);
+            telegram.press(43, confirmation);
+            assertThat(telegram.answeredCallbacks).containsExactly("click-43");
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith("Сохранил статью в раздел „Разработка“.");
+            assertThat(Files.readString(section.resolve("Проверка копий.md")))
+                    .contains("article_telegram_update_id: 42", "Проверяйте резервные копии.");
+            telegram.press(43, confirmation);
+            telegram.press(44, confirmation);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith("Сохранил статью в раздел „Разработка“.",
+                    "Статья уже сохранена.", "Статья уже сохранена.");
+            try (var files = Files.list(section)) {
+                assertThat(files.count()).isEqualTo(1);
+            }
+        }
+    }
+
+    @Test
+    void savesToAnotherSectionAfterRestartAndRefreshesRemovedOptions(@TempDir Path temp) throws Exception {
+        Path vault = Files.createDirectory(temp.resolve("vault"));
+        Path first = Files.createDirectories(vault.resolve("Аналитика/Заметки"));
+        Path second = Files.createDirectories(vault.resolve("Разработка/Заметки"));
+        Path database = temp.resolve("assistant.sqlite3");
+        String oldChoice;
+        try (var article = new LinkOperationFixture(vault, database); var telegram = new Fixture(article)) {
+            expectAmbiguousArticle(article);
+            telegram.route("/save_article " + ARTICLE_URL);
+            telegram.runPending();
+            telegram.press(43, telegram.button("Другой раздел"));
+            telegram.runPending();
+            assertThat(telegram.messages.getLast()).isEqualTo("Выберите раздел для статьи.");
+            oldChoice = telegram.button("Аналитика / Заметки");
+            assertThat(telegram.button("Разработка / Заметки")).isNotEqualTo(oldChoice);
+        }
+
+        Files.delete(first);
+        try (var article = new LinkOperationFixture(vault, database); var telegram = new Fixture(article)) {
+            telegram.press(44, oldChoice.substring(0, oldChoice.lastIndexOf(':') + 1) + "s999");
+            telegram.runPending();
+            assertThat(telegram.messages).containsExactly("Это действие больше недоступно.");
+            telegram.press(45, oldChoice);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith("Этот раздел недоступен. Выберите другой.");
+            assertThat(first).doesNotExist();
+            assertThat(second).isEmptyDirectory();
+            String newChoice = telegram.button("Разработка / Заметки");
+            assertThat(newChoice.getBytes(UTF_8).length).isBetween(1, 64);
+            telegram.press(46, newChoice);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith("Сохранил статью в раздел „Разработка / Заметки“.");
+            assertThat(second.resolve("Проверка копий.md")).isRegularFile();
+        }
+    }
+
+    @Test
+    void showsTheRemainingSectionsOnTheNextPage(@TempDir Path vault) throws Exception {
+        for (int i = 1; i <= 11; i++) {
+            Files.createDirectory(vault.resolve("Раздел %02d".formatted(i)));
+        }
+        try (var article = new LinkOperationFixture(vault); var telegram = new Fixture(article)) {
+            expectAmbiguousArticle(article);
+            telegram.route("/save_article " + ARTICLE_URL);
+            telegram.runPending();
+            telegram.press(43, telegram.button("Другой раздел"));
+            telegram.runPending();
+            telegram.press(44, telegram.button("Далее"));
+            telegram.runPending();
+            telegram.press(45, telegram.button("Раздел 11"));
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith("Сохранил статью в раздел „Раздел 11“.");
+            assertThat(vault.resolve("Раздел 11/Проверка копий.md")).isRegularFile();
+        }
+    }
+
+    @Test
+    void waitsForTheOwnerAndRejectsPublicationAtTheSeparateCallbackDeadline(@TempDir Path vault) throws Exception {
+        Path section = Files.createDirectory(vault.resolve("Разработка"));
+        var properties = Map.<String, Object>of("telegram.operations.link-timeout", "PT1S");
+        try (var article = new LinkOperationFixture(vault); var telegram = new Fixture(properties, article)) {
+            expectAmbiguousArticle(article);
+            telegram.route("/save_article " + ARTICLE_URL);
+            telegram.runPending();
+            String confirmation = telegram.button("Сохранить в „Разработка“");
+            telegram.advance(Duration.ofHours(1));
+            telegram.runPending();
+            assertThat(telegram.messages).hasSize(2);
+
+            telegram.beforeCallbackWrite = () -> telegram.timers.now += Duration.ofSeconds(1).toNanos();
+            telegram.press(43, confirmation);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith(TIMEOUT);
+            assertThat(section).isEmptyDirectory();
+
+            telegram.beforeCallbackWrite = () -> {};
+            telegram.press(44, confirmation);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith(TIMEOUT, "Сохранил статью в раздел „Разработка“.");
+            assertThat(section.resolve("Проверка копий.md")).isRegularFile();
+        }
+    }
+
+    @Test
+    void recognizesThePublishedNoteIfWritingTheCompletionToSqliteFailed(@TempDir Path temp) throws Exception {
+        Path vault = Files.createDirectory(temp.resolve("vault"));
+        Path section = Files.createDirectory(vault.resolve("Разработка"));
+        Path database = temp.resolve("assistant.sqlite3");
+        String confirmation;
+        try (var article = new LinkOperationFixture(vault, database); var telegram = new Fixture(article)) {
+            expectAmbiguousArticle(article);
+            telegram.route("/save_article " + ARTICLE_URL);
+            telegram.runPending();
+            confirmation = telegram.button("Сохранить в „Разработка“");
+            databaseChange(database, """
+                    CREATE TRIGGER reject_completion BEFORE UPDATE ON article_drafts
+                    BEGIN SELECT RAISE(FAIL, 'test failure'); END
+                    """);
+            telegram.press(43, confirmation);
+            telegram.runPending();
+            assertThat(telegram.messages).endsWith(FAILURE);
+        }
+
+        Path note = section.resolve("Проверка копий.md");
+        String edited = Files.readString(note).replace(ARTICLE_URL, "https://example.test/updated");
+        Files.writeString(note, edited);
+        databaseChange(database, "DROP TRIGGER reject_completion");
+        try (var article = new LinkOperationFixture(vault, database); var telegram = new Fixture(article)) {
+            telegram.press(43, confirmation);
+            telegram.runPending();
+            assertThat(telegram.messages).containsExactly("Статья уже сохранена.");
+            assertThat(Files.readString(note)).isEqualTo(edited);
+            try (var notes = Files.list(section)) {
+                assertThat(notes.count()).isEqualTo(1);
+            }
+        }
+    }
+
+    private static void databaseChange(Path database, String sql) throws Exception {
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database.toUri().toASCIIString());
+                var statement = connection.createStatement()) {
+            statement.executeUpdate(sql);
+        }
+    }
+
+    private static void expectAmbiguousArticle(LinkOperationFixture article) {
+        article.expectSource(ARTICLE_URL).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
+        article.expectCompletion().andRespond(completion("""
+                {"status":"ambiguous","section_id":"s1","title":"Проверка копий",
+                 "key_points":["Проверяйте резервные копии."]}
+                """));
+    }
 
     @ParameterizedTest
     @EnumSource(TelegramOperation.Command.class)
@@ -389,7 +567,10 @@ class TelegramOperationsTest {
         final ManualTimers timers = new ManualTimers();
         final ManualWorkers workers = new ManualWorkers();
         final List<String> messages = new ArrayList<>();
+        final List<JsonNode> keyboards = new ArrayList<>();
+        final List<String> answeredCallbacks = new ArrayList<>();
         Runnable onSend = () -> {};
+        Runnable beforeCallbackWrite = () -> {};
         HttpStatus sendStatus = HttpStatus.OK;
         private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
         private final TelegramRouter router;
@@ -399,19 +580,39 @@ class TelegramOperationsTest {
         }
 
         Fixture(Map<String, Object> properties, TelegramOperation... operations) {
+            this(properties, null, operations);
+        }
+
+        Fixture(LinkOperationFixture links) {
+            this(Map.of(), links);
+        }
+
+        Fixture(Map<String, Object> properties, LinkOperationFixture links) {
+            this(properties, links, links.operation(TelegramOperation.Command.SAVE_ARTICLE));
+        }
+
+        private Fixture(Map<String, Object> properties, LinkOperationFixture links, TelegramOperation... operations) {
             RestClient.Builder client = RestClient.builder().baseUrl("https://telegram.invalid");
-            MockRestServiceServer server = MockRestServiceServer.bindTo(client).build();
+            MockRestServiceServer server = MockRestServiceServer.bindTo(client).ignoreExpectOrder(true).build();
             server.expect(ExpectedCount.manyTimes(), requestTo("https://telegram.invalid/sendMessage"))
                     .andRespond(request -> {
                         var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
                         assertThat(body.path("chat_id").asLong()).isEqualTo(OWNER.chatId());
                         messages.add(body.path("text").asText());
+                        keyboards.add(body.at("/reply_markup/inline_keyboard"));
                         onSend.run();
                         return MockRestResponseCreators.withStatus(sendStatus)
                                 .contentType(MediaType.APPLICATION_JSON)
                                 .body("""
                                         {"ok":true,"result":{"message_id":1}}
                                         """)
+                                .createResponse(request);
+                    });
+            server.expect(ExpectedCount.manyTimes(), requestTo("https://telegram.invalid/answerCallbackQuery"))
+                    .andRespond(request -> {
+                        var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                        answeredCallbacks.add(body.path("callback_query_id").asText());
+                        return withSuccess("{\"ok\":true,\"result\":true}", MediaType.APPLICATION_JSON)
                                 .createResponse(request);
                     });
 
@@ -425,6 +626,18 @@ class TelegramOperationsTest {
             for (TelegramOperation operation : operations) {
                 context.registerBean(operation.command().route, TelegramOperation.class, () -> operation);
             }
+            if (links != null) {
+                for (TelegramOperation.Callback callback : links.callbacks()) {
+                    var observed = new TelegramOperation.Callback(callback.action(), (request, argument) -> {
+                        var result = callback.prepare().apply(request, argument);
+                        return TelegramOperation.PreparedResult.guarded(beforeWrite -> result.publish(() -> {
+                            beforeCallbackWrite.run();
+                            beforeWrite.run();
+                        }));
+                    });
+                    context.registerBean(callback.action(), TelegramOperation.Callback.class, () -> observed);
+                }
+            }
             context.register(TelegramRouter.class, TelegramOperations.class);
             context.refresh();
             router = context.getBean(TelegramRouter.class);
@@ -436,6 +649,25 @@ class TelegramOperationsTest {
             message.putObject("from").put("id", OWNER.userId());
             message.putObject("chat").put("type", "private").put("id", OWNER.chatId());
             router.route(update, REQUEST.updateId(), "assistant_bot", timers.now);
+        }
+
+        void press(long updateId, String data) {
+            var update = JSON.createObjectNode();
+            var callback = update.putObject("callback_query").put("id", "click-" + updateId).put("data", data);
+            callback.putObject("from").put("id", OWNER.userId());
+            callback.putObject("message").putObject("chat").put("type", "private").put("id", OWNER.chatId());
+            router.route(update, updateId, "assistant_bot", timers.now);
+        }
+
+        String button(String label) {
+            for (JsonNode row : keyboards.getLast()) {
+                for (JsonNode button : row) {
+                    if (label.equals(button.path("text").asText())) {
+                        return button.path("callback_data").asText();
+                    }
+                }
+            }
+            throw new AssertionError("Не найдена кнопка: " + label);
         }
 
         void runNext() {

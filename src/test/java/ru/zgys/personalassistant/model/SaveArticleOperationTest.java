@@ -189,19 +189,35 @@ class SaveArticleOperationTest {
     }
 
     @Test
-    void leavesTheVaultUntouchedWhenTheModelCannotChooseAnExistingSection() throws IOException {
+    void leavesTheVaultUntouchedWhenTheModelReturnsAnUnknownSection() throws IOException {
         Path section = sections();
         try (var fixture = new LinkOperationFixture(vault)) {
             expectSource(fixture);
             expectSource(fixture);
             fixture.expectCompletion().andRespond(completion(
-                    SELECTED.replace("\"selected\"", "\"ambiguous\"").replace("\"s2\"", "\"\"")));
+                    SELECTED.replace("\"selected\"", "\"ambiguous\"").replace("\"s2\"", "\"unknown\"")));
             fixture.expectCompletion().andRespond(completion(SELECTED.replace("\"s2\"", "\"../outside\"")));
-            assertThat(prepare(fixture, 42, ORIGINAL).publish().text())
-                    .isEqualTo("Не удалось однозначно выбрать раздел Obsidian. Статья пока не сохранена.");
+            assertThatThrownBy(() -> prepare(fixture, 42, ORIGINAL)).isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> prepare(fixture, 43, ORIGINAL)).isInstanceOf(IllegalStateException.class);
             assertThat(section).isEmptyDirectory();
             assertThat(vault.resolve("Книги")).isEmptyDirectory();
+        }
+    }
+
+    @Test
+    void aReplayedCommandCannotBypassAnAlreadyProposedSection() throws IOException {
+        Path section = sections();
+        try (var fixture = new LinkOperationFixture(vault)) {
+            expectSource(fixture);
+            fixture.expectCompletion().andRespond(completion(SELECTED.replace("\"selected\"", "\"ambiguous\"")));
+            expectAvailableArticle(fixture);
+            var ambiguous = prepare(fixture, 42, ORIGINAL);
+            var selected = prepare(fixture, 42, ORIGINAL);
+
+            var offer = ambiguous.publish();
+            assertThat(offer.text()).isEqualTo("Сохранить статью в раздел „Разработка“?");
+            assertThat(selected.publish()).isEqualTo(offer);
+            assertThat(section).isEmptyDirectory();
         }
     }
 

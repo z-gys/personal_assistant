@@ -33,6 +33,7 @@ class TelegramOperations {
 
     private final TelegramApi api;
     private final Map<TelegramOperation.Command, TelegramOperation> operations;
+    private final Map<String, TelegramOperation.Callback> callbacks;
     private final LongSupplier nanoTime;
     private final ExecutorService workers;
     private final ScheduledExecutorService timers;
@@ -40,7 +41,7 @@ class TelegramOperations {
     private final long askTimeout;
     private final long linkTimeout;
 
-    TelegramOperations(TelegramApi api, List<TelegramOperation> operations,
+    TelegramOperations(TelegramApi api, List<TelegramOperation> operations, List<TelegramOperation.Callback> callbacks,
             @Qualifier("telegramNanoTime") LongSupplier nanoTime,
             @Qualifier("telegramOperationWorkers") ExecutorService workers,
             @Qualifier("telegramOperationTimers") ScheduledExecutorService timers,
@@ -50,12 +51,23 @@ class TelegramOperations {
         this.api = api;
         this.operations = operations.stream().collect(
                 Collectors.toUnmodifiableMap(TelegramOperation::command, Function.identity()));
+        this.callbacks = callbacks.stream().collect(
+                Collectors.toUnmodifiableMap(TelegramOperation.Callback::action, Function.identity()));
         this.nanoTime = nanoTime;
         this.workers = workers;
         this.timers = timers;
         this.progressInterval = positiveNanos(progressInterval, "progress-interval");
         this.askTimeout = positiveNanos(askTimeout, "ask-timeout");
         this.linkTimeout = positiveNanos(linkTimeout, "link-timeout");
+    }
+
+    TelegramOperation.Callback callback(String action) {
+        return callbacks.get(action);
+    }
+
+    void startLinkCallback(TelegramOperation.Callback callback, TelegramHandler.Request request, String argument,
+            long startedAt) {
+        new Attempt(startedAt, linkTimeout, () -> callback.prepare().apply(request, argument)).start();
     }
 
     boolean dispatch(String route, TelegramHandler.Request request, String argument, long receivedAt) {
@@ -119,6 +131,7 @@ class TelegramOperations {
         private final FutureTask<Void> preparation;
         private final ReentrantLock delivery = new ReentrantLock();
         private boolean finished;
+        private boolean publicationStarted;
         private ScheduledFuture<?> deadlineTimer;
         private ScheduledFuture<?> progressTimer;
 
@@ -130,7 +143,7 @@ class TelegramOperations {
 
         void start() {
             synchronized (this) {
-                deadlineTimer = timers.schedule(this::expire, remaining(), NANOSECONDS);
+                deadlineTimer = timers.schedule(() -> expire(true), remaining(), NANOSECONDS);
                 scheduleProgress();
             }
             workers.execute(preparation);
@@ -166,9 +179,11 @@ class TelegramOperations {
             scheduleProgress();
         }
 
-        private void expire() {
+        private void expire(boolean interruptPreparation) {
             if (finish()) {
-                preparation.cancel(true);
+                if (interruptPreparation) {
+                    preparation.cancel(true);
+                }
                 workers.execute(() -> {
                     delivery.lock();
                     try {
@@ -182,27 +197,53 @@ class TelegramOperations {
 
         private void prepareAndPublish(Supplier<TelegramOperation.PreparedResult> prepare) {
             if (remaining() <= 0) {
-                expire();
+                expire(false);
                 return;
             }
-            TelegramOperation.PreparedResult result;
+            TelegramOperation.Reply reply;
             try {
-                result = Objects.requireNonNull(prepare.get());
-            } catch (RuntimeException ex) {
-                result = () -> operationFailure(ex);
+                reply = run(prepare);
+            } catch (PublicationExpired ex) {
+                expire(false);
+                return;
             }
 
             delivery.lock();
             try {
-                boolean withinDeadline;
+                notifyUser(reply);
+            } finally {
+                delivery.unlock();
+            }
+        }
+
+        private TelegramOperation.Reply run(Supplier<TelegramOperation.PreparedResult> prepare) {
+            try {
+                TelegramOperation.Reply reply = Objects.requireNonNull(prepare.get().publish(this::beginPublication));
+                beginPublication();
+                return reply;
+            } catch (PublicationExpired ex) {
+                throw ex;
+            } catch (RuntimeException ex) {
+                beginPublication();
+                LOG.warn("Не удалось обработать операцию Telegram ({}).", ex.getClass().getSimpleName());
+                return new TelegramOperation.Reply(FAILURE);
+            }
+        }
+
+        private void beginPublication() {
+            delivery.lock();
+            try {
                 synchronized (this) {
-                    // Даже при задержке таймера решение о публикации принимает монотонный дедлайн.
-                    withinDeadline = remaining() > 0;
-                    if (!finish()) {
+                    if (publicationStarted) {
                         return;
                     }
+                    // Дедлайн действует и при задержке таймера до начала записи или отправки ответа.
+                    if (finished || remaining() <= 0) {
+                        throw new PublicationExpired();
+                    }
+                    finish();
+                    publicationStarted = true;
                 }
-                notifyUser(withinDeadline ? publish(result) : new TelegramOperation.Reply(TIMEOUT));
             } finally {
                 delivery.unlock();
             }
@@ -219,18 +260,7 @@ class TelegramOperations {
             }
             return true;
         }
-
-        private TelegramOperation.Reply publish(TelegramOperation.PreparedResult result) {
-            try {
-                return Objects.requireNonNull(result.publish());
-            } catch (RuntimeException ex) {
-                return operationFailure(ex);
-            }
-        }
-
-        private TelegramOperation.Reply operationFailure(RuntimeException ex) {
-            LOG.warn("Не удалось обработать операцию Telegram ({}).", ex.getClass().getSimpleName());
-            return new TelegramOperation.Reply(FAILURE);
-        }
     }
+
+    private static final class PublicationExpired extends RuntimeException {}
 }

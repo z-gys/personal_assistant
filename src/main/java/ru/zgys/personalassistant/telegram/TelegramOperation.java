@@ -12,6 +12,8 @@ import ru.zgys.personalassistant.http.HttpLink;
 public record TelegramOperation(Command command,
         BiFunction<TelegramHandler.Request, String, PreparedResult> prepare) {
 
+    public record Callback(String action, BiFunction<TelegramHandler.Request, String, PreparedResult> prepare) {}
+
     public enum Command {
         ASK("ask", "Сейчас поищу.", "Напишите вопрос после /ask."),
         SAVE_TOOL("save_tool", "Посмотрю, что это за инструмент.", invalidLink("save_tool", "tool")),
@@ -53,12 +55,34 @@ public record TelegramOperation(Command command,
     }
 
     /**
-     * Подготовка только читает данные. Здесь выполняется короткая запись подготовленного результата,
-     * если она нужна, и возвращается ответ для Telegram.
+     * Подготовка читает данные. Результат при необходимости публикуется и формирует ответ для Telegram.
      */
     @FunctionalInterface
     public interface PreparedResult {
         Reply publish();
+
+        default Reply publish(Runnable beforeWrite) {
+            beforeWrite.run();
+            return publish();
+        }
+
+        /**
+         * Пока действует дедлайн, сценарий может перепроверить данные и подготовить результат.
+         * Перед публикацией заметки или изменением SQLite сценарий вызывает beforeWrite.
+         */
+        static PreparedResult guarded(Function<Runnable, Reply> action) {
+            return new PreparedResult() {
+                @Override
+                public Reply publish() {
+                    return action.apply(() -> {});
+                }
+
+                @Override
+                public Reply publish(Runnable beforeWrite) {
+                    return action.apply(beforeWrite);
+                }
+            };
+        }
     }
 
     public record Reply(String text, List<List<TelegramApi.InlineButton>> keyboard,

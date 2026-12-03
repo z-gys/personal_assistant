@@ -1,6 +1,9 @@
 package ru.zgys.personalassistant.model;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -25,8 +28,18 @@ public final class LinkOperationFixture implements AutoCloseable {
     private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
     private final MockRestServiceServer source;
     private final MockRestServiceServer model;
+    private final Path temporaryDatabase;
 
-    public LinkOperationFixture(Path vault) {
+    public LinkOperationFixture(Path vault) throws IOException {
+        this(vault, Files.createTempFile("link-operation-", ".sqlite3"), true);
+    }
+
+    public LinkOperationFixture(Path vault, Path database) {
+        this(vault, database, false);
+    }
+
+    private LinkOperationFixture(Path vault, Path database, boolean temporary) {
+        temporaryDatabase = temporary ? database : null;
         RestClient.Builder sourceClient = RestClient.builder();
         source = MockRestServiceServer.bindTo(sourceClient).build();
         RestClient.Builder modelClient = RestClient.builder();
@@ -35,13 +48,18 @@ public final class LinkOperationFixture implements AutoCloseable {
                 .restClientBuilder(modelClient).responseErrorHandler(new DefaultResponseErrorHandler()).build();
 
         context.getEnvironment().getPropertySources().addFirst(
-                new MapPropertySource("vault", Map.of("assistant.obsidian.path", vault.toString())));
+                new MapPropertySource("vault", Map.of("assistant.obsidian.path", vault.toString(),
+                        "assistant.sqlite.path", database.toString())));
         context.scan("ru.zgys.personalassistant.links", "ru.zgys.personalassistant.obsidian");
         context.registerBean("linkRestClient", RestClient.class, sourceClient::build,
                 definition -> definition.setPrimary(true));
         context.registerBean(ObjectMapper.class, () -> JSON);
         context.registerBean(LanguageModel.class, () -> new LanguageModel(Optional.of(api), JSON));
         context.refresh();
+    }
+
+    public List<TelegramOperation.Callback> callbacks() {
+        return List.copyOf(context.getBeansOfType(TelegramOperation.Callback.class).values());
     }
 
     public TelegramOperation operation(TelegramOperation.Command command) {
@@ -69,9 +87,15 @@ public final class LinkOperationFixture implements AutoCloseable {
     }
 
     @Override
-    public void close() {
-        context.close();
-        source.verify();
-        model.verify();
+    public void close() throws IOException {
+        try {
+            context.close();
+            source.verify();
+            model.verify();
+        } finally {
+            if (temporaryDatabase != null) {
+                Files.deleteIfExists(temporaryDatabase);
+            }
+        }
     }
 }
