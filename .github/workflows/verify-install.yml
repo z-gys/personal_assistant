@@ -1,0 +1,53 @@
+name: Verify trusted scan installation
+on:
+  push:
+    branches: [ci/verify-scan-install-1204]
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    env:
+      BASE_SHA: b0f5b32822f6b69094e0fad5ee667cb88273941d
+      HEAD_SHA: 3cacf5353865c07fb4b7667a2b726a222675c395
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Immutable pre-existing secret scanning policy from main.
+          ref: f8ec0344d8e676fa26b48ce347d2669bea0f9ebc
+          fetch-depth: 0
+          persist-credentials: false
+      - id: reviewed
+        run: |
+          git fetch --no-tags --no-recurse-submodules origin refs/pull/4/merge
+          merge=$(git rev-parse FETCH_HEAD)
+          test "$(git rev-parse "$merge^1")" = "$BASE_SHA"
+          test "$(git rev-parse "$merge^2")" = "$HEAD_SHA"
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+      - name: Install Gitleaks 8.30.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=gitleaks_8.30.1_linux_x64.tar.gz
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/$archive"
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$archive" |
+            sha256sum --check
+          mkdir -p gitleaks-bin
+          tar -xzf "$archive" -C gitleaks-bin gitleaks
+          printf '%s\n' "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+      - name: Verify the exact pull request range
+        run: sh scripts/scan-pr-secrets.sh "$BASE_SHA" "$HEAD_SHA"
+      - name: Record the scan result
+        if: always() && steps.reviewed.outputs.merge != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+          MERGE_SHA: ${{ steps.reviewed.outputs.merge }}
+        run: |
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$MERGE_SHA" \
+            -f state="$state" -f context='PR Gitleaks' -f description='Verified bootstrap PR with pinned scanner' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
