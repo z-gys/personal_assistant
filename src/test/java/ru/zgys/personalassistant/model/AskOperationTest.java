@@ -88,8 +88,22 @@ class AskOperationTest {
     }
 
     @Test
+    void answersAnInflectedQuestionLocallyAndRetriesAnEnglishAnswerInRussian() throws IOException {
+        Files.writeString(vault.resolve("План.md"), "Выпуск состоится 3 декабря.");
+        try (var fixture = new Fixture(vault)) {
+            fixture.expectCompletion().andRespond(completion("""
+                    {"status":"sufficient","answer":"Выпуск is ready to ship and will arrive tomorrow.","source_ids":["s1"]}
+                    """));
+            fixture.expectCompletion().andRespond(completion("""
+                    {"status":"sufficient","answer":"Выпуск состоится 3 декабря.","source_ids":["s1"]}
+                    """));
+            assertThat(fixture.ask("Каков срок выпуска?").text()).startsWith("Выпуск состоится 3 декабря.");
+        }
+    }
+
+    @Test
     void explainsTheConflictAndLinksTheNoteAndOriginalWikiPage() throws IOException {
-        Files.writeString(vault.resolve("Retention.md"), "Регламент хранит выгрузки 7 дней.");
+        Files.writeString(vault.resolve("Retention.md"), "Регламент хранит выгрузки 7 дней. ".repeat(600));
         wikiNote("Policy.md", "https://wiki.example.test/dqf/retention#duration", "Регламент хранит выгрузки 14 дней.");
         try (var fixture = new Fixture(vault)) {
             fixture.expectCompletion().andRespond(request -> {

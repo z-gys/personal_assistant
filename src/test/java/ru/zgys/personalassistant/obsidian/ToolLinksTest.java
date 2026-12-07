@@ -7,10 +7,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -29,6 +32,54 @@ class ToolLinksTest {
 
     @TempDir
     Path vault;
+
+    @Test
+    void preservesTheGroupModeAndNamedAclOfTheReplacedFile() throws Exception {
+        Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), HEADER);
+        Files.setPosixFilePermissions(note, PosixFilePermissions.fromString("rw-r-----"));
+        boolean mac = System.getProperty("os.name").startsWith("Mac");
+        if (mac) {
+            run("/bin/chmod", "+a", "everyone allow read,readattr", note.toString());
+        } else {
+            org.junit.jupiter.api.Assumptions.assumeTrue(Files.isExecutable(Path.of("/usr/bin/setfacl")));
+            run("/usr/bin/setfacl", "-m", "u:65534:r", note.toString());
+        }
+        String[] list = mac ? new String[] {"/bin/ls", "-le", note.toString()}
+                : new String[] {"/usr/bin/getfacl", "-cpn", note.toString()};
+        String metadata = run(list);
+        String acl = mac ? metadata.lines().filter(line -> line.stripLeading().startsWith("0:")).findFirst().orElseThrow()
+                : metadata;
+        var before = Files.readAttributes(note, PosixFileAttributes.class);
+        assertThat(new ToolLinks(vault.toString(), "").appendIfNew(TOOL, 42, DESCRIPTION)).isTrue();
+        var after = Files.readAttributes(note, PosixFileAttributes.class);
+        assertThat(after.owner()).isEqualTo(before.owner());
+        assertThat(after.group()).isEqualTo(before.group());
+        assertThat(after.permissions()).isEqualTo(before.permissions());
+        assertThat(run(list)).contains(acl);
+    }
+
+    private static String run(String... command) throws Exception {
+        var process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertThat(process.waitFor()).as(output).isZero();
+        return output;
+    }
+
+    @Test
+    void checksTheDeadlineAfterRecheckingTheFileAndBeforeReplacingIt() throws IOException {
+        Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), HEADER);
+        var reads = new AtomicInteger();
+        var links = new ToolLinks(vault.toString(), "", path -> {
+            reads.incrementAndGet();
+            return MarkdownVault.readBytes(path.getParent(), path);
+        });
+        assertThatThrownBy(() -> links.appendIfNew(TOOL, 42, DESCRIPTION, () -> {
+            assertThat(reads).hasValue(2);
+            throw new IllegalStateException("Дедлайн");
+        })).hasMessage("Дедлайн");
+        assertThat(Files.readString(note)).isEqualTo(HEADER);
+        assertOnlyNoteRemains(note);
+    }
 
     @Test
     void preservesAnExternalEditEvenWhenSizeAndModificationTimeStayTheSame() throws IOException {

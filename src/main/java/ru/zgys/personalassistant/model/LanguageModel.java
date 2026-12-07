@@ -3,6 +3,7 @@ package ru.zgys.personalassistant.model;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -63,6 +64,19 @@ public final class LanguageModel {
         return value;
     }
 
+    public JsonNode structuredInRussian(String instructions, String input, ObjectNode schema,
+            Predicate<JsonNode> languageMatches) {
+        JsonNode value = structured(instructions, input, schema);
+        if (!languageMatches.test(value)) {
+            value = structured(instructions + "\nСформулируй каждое предложение по-русски. "
+                    + "Сохрани исходное написание технических названий.", input, schema);
+            if (!languageMatches.test(value)) {
+                throw ModelException.invalidResponse();
+            }
+        }
+        return value;
+    }
+
     private static ChatCompletionRequest request(String instructions, String input) {
         return new ChatCompletionRequest(List.of(
                 new ChatCompletionMessage(instructions, Role.SYSTEM),
@@ -74,7 +88,12 @@ public final class LanguageModel {
         ResponseEntity<ChatCompletion> response;
         try {
             response = client.chatCompletionEntity(request);
-        } catch (ResourceAccessException | RestClientResponseException e) {
+        } catch (RestClientResponseException e) {
+            if (e.getStatusCode().value() == 413 || (e.getStatusCode().value() == 400 && contextLimit(e))) {
+                throw ModelException.contextLimit();
+            }
+            throw ModelException.unavailable();
+        } catch (ResourceAccessException e) {
             throw ModelException.unavailable();
         } catch (RestClientException e) {
             throw ModelException.invalidResponse();
@@ -98,5 +117,19 @@ public final class LanguageModel {
             throw ModelException.invalidResponse();
         }
         return text;
+    }
+
+    private boolean contextLimit(RestClientResponseException response) {
+        try {
+            JsonNode body = jsonReader.readTree(response.getResponseBodyAsString());
+            if (body == null) {
+                return false;
+            }
+            JsonNode error = body.path("error");
+            return "exceed_context_size_error".equals(error.path("type").asText())
+                    || "context_length_exceeded".equals(error.path("code").asText());
+        } catch (JsonProcessingException ex) {
+            return false;
+        }
     }
 }

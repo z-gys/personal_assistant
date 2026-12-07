@@ -20,13 +20,15 @@ class TelegramRouter {
             "/([a-z_]+)(?:@([A-Za-z0-9_]+))?(?=\\s|\\z)", Pattern.UNICODE_CHARACTER_CLASS);
 
     private final TelegramOwner owner;
+    private final OwnerChatBinding binding;
     private final TelegramApi api;
     private final Map<TelegramHandler.Route, TelegramHandler> handlers;
     private final TelegramOperations operations;
 
     TelegramRouter(TelegramOwner owner, TelegramApi api, List<TelegramHandler> handlers,
-            TelegramOperations operations) {
+            TelegramOperations operations, OwnerChatBinding binding) {
         this.owner = owner;
+        this.binding = binding;
         this.api = api;
         this.handlers = handlers.stream().collect(
                 Collectors.toUnmodifiableMap(TelegramHandler::route, Function.identity()));
@@ -36,12 +38,14 @@ class TelegramRouter {
     void route(JsonNode update, long updateId, String botUsername, long receivedAt) {
         JsonNode message = update.path("message");
         if (isOwnerChat(message.path("from"), message.path("chat"))) {
+            binding.confirm();
             routeCommand(message.path("text").textValue(), updateId, botUsername, receivedAt);
             return;
         }
 
         JsonNode callback = update.path("callback_query");
         if (isOwnerChat(callback.path("from"), callback.path("message").path("chat"))) {
+            binding.confirm();
             routeCallback(callback, updateId, receivedAt);
         }
     }

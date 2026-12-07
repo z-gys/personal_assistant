@@ -15,13 +15,16 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -51,6 +54,52 @@ class AddTaskCommandTest {
 
     @TempDir
     Path tempDirectory;
+
+    @Test
+    void reportsAnIncompleteSummaryAfterAnUnconfirmedPage() {
+        try (var bot = new Fixture(database())) {
+            bot.server.expect(requestTo("https://telegram.test/sendMessage")).andRespond(withServerError());
+            bot.expectReply("Не удалось доставить бриф полностью. Повторите /summary позже.", null, SENT);
+            bot.requestSummary(1, "");
+        }
+    }
+
+    @Test
+    void queuesTheEntireSummarySnapshotBeforeReturningToPolling() {
+        var queue = new ArrayDeque<Runnable>();
+        try (var bot = new Fixture(database(), queue::add)) {
+            bot.addMeetingTasks(OWNER.id(), List.of("Старая задача"));
+            bot.requestSummary(1, "");
+            bot.addMeetingTasks(OWNER.id(), List.of("Новая задача"));
+            assertThat(queue).hasSize(1);
+            bot.server.expect(requestTo("https://telegram.test/sendMessage")).andExpect(request -> {
+                String text = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes()).path("text").asText();
+                assertThat(text).contains("Старая задача").doesNotContain("Новая задача");
+            }).andRespond(SENT);
+            queue.remove().run();
+        }
+    }
+
+    @Test
+    void doesNotSendAnUnsolicitedReminderUntilTheConfiguredPairHasBeenVerified() throws Exception {
+        Instant deadline = Instant.parse("2026-12-01T11:30:00Z");
+        try (var bot = new Fixture(database())) {
+            bot.now.set(deadline);
+            bot.expectReply("Добавил задачу „Демо“. Дедлайн — 01.12.2026 в 14:30 МСК.", null, SENT);
+            bot.handler.handle().accept(new TelegramHandler.Request(OWNER.id(), 1), "Демо --due 2026-12-01 14:30");
+            bot.runReminders();
+            assertThat(firstReminder(1)).isNull();
+            bot.context.getBean(OwnerChatBinding.class).confirm();
+        }
+        try (var bot = new Fixture(database())) {
+            bot.now.set(deadline);
+            bot.expectReply("Наступил срок задачи №1.\nДемо", "complete_task:1", SENT);
+            bot.runReminders();
+            assertThat(firstReminder(1)).isEqualTo(deadline);
+        }
+        assertThat(new OwnerChatBinding(database().toString(), new TelegramOwner(OWNER.id(), 101, 303)).verified())
+                .isFalse();
+    }
 
     @Test
     void sendsASeparateReminderWhenTheExplicitDeadlineArrives() {
@@ -97,6 +146,34 @@ class AddTaskCommandTest {
         assertThat(firstReminder(1)).isEqualTo(deadline);
         assertThat(firstReminder(2)).isNull();
         assertThat(firstReminder(3)).isNull();
+    }
+
+    @Test
+    void pausesAllDueRemindersUntilRetryAfterAndChecksTheirStatusAgain() throws Exception {
+        Instant deadline = Instant.parse("2026-12-01T11:30:00Z");
+        var nanos = new AtomicLong();
+        try (var bot = new Fixture(database(), Runnable::run, nanos::get)) {
+            bot.now.set(deadline);
+            for (int i = 1; i <= 2; i++) {
+                bot.send(i, "Демо " + i + " --due 2026-12-01 14:30",
+                        "Добавил задачу „Демо " + i + "“. Дедлайн — 01.12.2026 в 14:30 МСК.");
+            }
+            bot.expectReply("Наступил срок задачи №1.\nДемо 1", "complete_task:1",
+                    withStatus(HttpStatus.TOO_MANY_REQUESTS).contentType(MediaType.APPLICATION_JSON)
+                            .body("{\"parameters\":{\"retry_after\":10}}"));
+            bot.runReminders();
+            bot.server.verify();
+            bot.server.reset();
+            nanos.set(Duration.ofSeconds(9).toNanos());
+            bot.runReminders();
+            assertThat(firstReminder(1)).isNull();
+            bot.complete(3, 1);
+            nanos.set(Duration.ofSeconds(10).toNanos());
+            bot.expectReply("Наступил срок задачи №2.\nДемо 2", "complete_task:2", SENT);
+            bot.runReminders();
+            assertThat(firstReminder(1)).isNull();
+            assertThat(firstReminder(2)).isEqualTo(deadline);
+        }
     }
 
     @Test
@@ -406,13 +483,25 @@ class AddTaskCommandTest {
         private final AtomicReference<Instant> now = new AtomicReference<>(Instant.now());
 
         Fixture(Path database) {
+            this(database, Runnable::run);
+        }
+
+        Fixture(Path database, Executor worker) {
+            this(database, worker, System::nanoTime);
+        }
+
+        Fixture(Path database, Executor worker, LongSupplier nanos) {
             RestClient.Builder client = RestClient.builder().baseUrl("https://telegram.test");
             server = MockRestServiceServer.bindTo(client).build();
             context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("testDatabase",
                     Map.of("assistant.sqlite.path", database.toString())));
-            context.registerBean(TelegramApi.class, () -> new TelegramApi(client.build(), OWNER, JSON));
+            var timers = new TelegramConfiguration().telegramOperationTimers();
+            context.registerBean("telegramOperationTimers", ScheduledThreadPoolExecutor.class, () -> timers);
+            context.registerBean(TelegramApi.class, () -> new TelegramApi(client.build(), OWNER, JSON, nanos, timers));
+            context.registerBean(TelegramOwner.class, () -> OWNER);
+            context.register(OwnerChatBinding.class);
             context.registerBean(InstantSource.class, () -> now::get);
-            context.registerBean("telegramOperationWorkers", Executor.class, () -> Runnable::run);
+            context.registerBean("telegramOperationWorkers", Executor.class, () -> worker);
             context.scan("ru.zgys.personalassistant.tasks", "ru.zgys.personalassistant.brief");
             context.refresh();
             handler = context.getBean("addTaskHandler", TelegramHandler.class);
@@ -441,6 +530,7 @@ class AddTaskCommandTest {
         }
 
         void handle(long updateId, String argument) {
+            context.getBean(OwnerChatBinding.class).confirm();
             handler.handle().accept(new TelegramHandler.Request(OWNER.id(), updateId), argument);
         }
 

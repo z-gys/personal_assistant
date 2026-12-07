@@ -74,6 +74,19 @@ class SaveArticleOperationTest {
     }
 
     @Test
+    void rejectsMixedLanguagePointsAndAnEnglishTitleBeforeWriting() throws IOException {
+        Path section = sections();
+        try (var fixture = new LinkOperationFixture(vault)) {
+            expectSource(fixture);
+            fixture.expectCompletion().andRespond(completion(SELECTED.replace("Читатели могут работать одновременно с записью.",
+                    "Readers can work concurrently.")));
+            fixture.expectCompletion().andRespond(completion(SELECTED.replace("Журнал SQLite", "How the journal works")));
+            assertThatThrownBy(() -> prepare(fixture, 42, ORIGINAL)).isInstanceOf(ModelException.class);
+            assertThat(section).isEmptyDirectory();
+        }
+    }
+
+    @Test
     void recognizesTheSourcePropertyInAMovedNoteBeforeDownloadingTheOriginal() throws IOException {
         Path originalNote = Files.writeString(vault.resolve("Статья.md"), """
                 ---

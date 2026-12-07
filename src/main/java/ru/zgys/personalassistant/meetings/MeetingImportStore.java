@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -41,14 +43,17 @@ class MeetingImportStore {
         }
     }
 
-    boolean contains(String ownerId, String meetingKey) {
+    Set<String> importedKeys(String ownerId) {
         try (var connection = dataSource.getConnection(); var query = connection.prepareStatement("""
-                SELECT 1 FROM meeting_imports WHERE owner_id = ? AND meeting_key = ?
+                SELECT meeting_key FROM meeting_imports WHERE owner_id = ?
                 """)) {
             query.setString(1, ownerId);
-            query.setString(2, meetingKey);
             try (var result = query.executeQuery()) {
-                return result.next();
+                Set<String> keys = new HashSet<>();
+                while (result.next()) {
+                    keys.add(result.getString(1));
+                }
+                return keys;
             }
         } catch (SQLException ex) {
             throw new IllegalStateException("Не удалось проверить журнал импорта встреч.", ex);

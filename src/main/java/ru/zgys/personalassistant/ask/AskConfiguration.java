@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import ru.zgys.personalassistant.model.LanguageModel;
+import ru.zgys.personalassistant.model.RussianOutput;
 import ru.zgys.personalassistant.obsidian.MarkdownIndex;
 import ru.zgys.personalassistant.telegram.TelegramApi;
 import ru.zgys.personalassistant.telegram.TelegramOperation;
@@ -115,7 +116,9 @@ class AskConfiguration {
             sourcesById.put(id, source);
         }
 
-        JsonNode result = model.structured(INSTRUCTIONS, input.toString(), schema);
+        JsonNode result = model.structuredInRussian(INSTRUCTIONS, input.toString(), schema, value ->
+                "insufficient".equals(value.path("status").asText()) || value.path("answer").asText().isBlank()
+                        || RussianOutput.prose(value.path("answer").asText()));
         String status = result.get("status").asText();
         JsonNode sourceIds = result.get("source_ids");
         if ("insufficient".equals(status)) {

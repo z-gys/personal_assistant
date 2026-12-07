@@ -3,6 +3,7 @@ package ru.zgys.personalassistant.model;
 public final class ModelException extends RuntimeException {
     public enum Reason {
         UNAVAILABLE,
+        CONTEXT_LIMIT,
         INVALID_RESPONSE
     }
 
@@ -19,6 +20,10 @@ public final class ModelException extends RuntimeException {
 
     static ModelException invalidResponse() {
         return new ModelException(Reason.INVALID_RESPONSE, "Модель вернула некорректный ответ.");
+    }
+
+    static ModelException contextLimit() {
+        return new ModelException(Reason.CONTEXT_LIMIT, "Запрос превышает контекст модели.");
     }
 
     public Reason reason() {

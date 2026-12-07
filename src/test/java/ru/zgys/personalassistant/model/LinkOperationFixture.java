@@ -19,6 +19,7 @@ import org.springframework.test.web.client.match.MockRestRequestMatchers;
 import org.springframework.test.web.client.response.MockRestResponseCreators;
 import org.springframework.web.client.DefaultResponseErrorHandler;
 import org.springframework.web.client.RestClient;
+import ru.zgys.personalassistant.obsidian.ToolLinks;
 import ru.zgys.personalassistant.telegram.TelegramOperation;
 
 public final class LinkOperationFixture implements AutoCloseable {
@@ -60,6 +61,10 @@ public final class LinkOperationFixture implements AutoCloseable {
 
     public List<TelegramOperation.Callback> callbacks() {
         return List.copyOf(context.getBeansOfType(TelegramOperation.Callback.class).values());
+    }
+
+    public ToolLinks toolLinks() {
+        return context.getBean(ToolLinks.class);
     }
 
     public TelegramOperation operation(TelegramOperation.Command command) {

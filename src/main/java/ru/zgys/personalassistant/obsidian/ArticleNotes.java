@@ -8,7 +8,10 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -23,6 +26,7 @@ public final class ArticleNotes {
     private static final int MAX_FILENAME_ATTEMPTS = 100;
 
     private final MarkdownVault vault;
+    private final Map<Path, ArticleIdentity> identities = new HashMap<>();
 
     ArticleNotes(@Value("${assistant.obsidian.path:}") String path,
             @Value("${assistant.obsidian.vault-name:}") String name) {
@@ -31,7 +35,7 @@ public final class ArticleNotes {
 
     public synchronized boolean alreadySaved(String url, long updateId) {
         try {
-            return alreadySaved(vault.root(), HttpLink.normalize(url).toString(), updateId);
+            return alreadySaved(vault.root(), HttpLink.normalize(url).toString(), updateId, false);
         } catch (IOException ex) {
             throw new UncheckedIOException(ex);
         }
@@ -51,7 +55,7 @@ public final class ArticleNotes {
             Runnable beforeWrite) {
         try {
             Path root = vault.root();
-            if (alreadySaved(root, HttpLink.normalize(url).toString(), updateId)) {
+            if (alreadySaved(root, HttpLink.normalize(url).toString(), updateId, true)) {
                 return false;
             }
             Path relative = Path.of(section).normalize();
@@ -94,18 +98,35 @@ public final class ArticleNotes {
         }
     }
 
-    private boolean alreadySaved(Path root, String normalizedUrl, long updateId) throws IOException {
-        for (Path note : vault.notes(root)) {
-            var properties = vault.properties(root, note);
-            if (properties.get("article_telegram_update_id") instanceof Number id
-                    && Long.toString(updateId).equals(id.toString())) {
-                return true;
+    private boolean alreadySaved(Path root, String normalizedUrl, long updateId, boolean verifyContents) throws IOException {
+        var notes = vault.notes(root);
+        identities.keySet().retainAll(new HashSet<>(notes));
+        for (Path note : notes) {
+            var version = MarkdownVault.version(note);
+            var identity = identities.get(note);
+            if (verifyContents || identity == null || version == null || !version.equals(identity.version())
+                    || identity.matches(normalizedUrl, updateId)) {
+                identity = readIdentity(root, note, version);
             }
-            if (properties.get("article_url") instanceof String url && matches(normalizedUrl, url)) {
+            if (identity.matches(normalizedUrl, updateId)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private ArticleIdentity readIdentity(Path root, Path note, MarkdownVault.FileVersion version) throws IOException {
+        var properties = vault.properties(root, note);
+        var identity = new ArticleIdentity(version, properties.get("article_telegram_update_id") instanceof Number id
+                ? id.toString() : null, properties.get("article_url") instanceof String url ? url : null);
+        identities.put(note, identity);
+        return identity;
+    }
+
+    private record ArticleIdentity(MarkdownVault.FileVersion version, String updateId, String url) {
+        boolean matches(String normalizedUrl, long candidateId) {
+            return Long.toString(candidateId).equals(updateId) || (url != null && ArticleNotes.matches(normalizedUrl, url));
+        }
     }
 
     private static boolean matches(String normalizedUrl, String existing) {

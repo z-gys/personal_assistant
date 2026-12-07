@@ -62,7 +62,7 @@ class SummaryCommand {
             api.sendMessage("Не удалось получить список задач. Попробуйте позже.");
             return;
         }
-        api.sendMessages(messages(brief), worker);
+        api.sendMessages(messages(brief), worker, "Не удалось доставить бриф полностью. Повторите /summary позже.");
     }
 
     private static List<OutgoingMessage> messages(Brief brief) {

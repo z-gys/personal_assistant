@@ -3,6 +3,7 @@ package ru.zgys.personalassistant.telegram;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -85,9 +86,12 @@ class TelegramOperations {
 
     private void confirm(TelegramOperation.Command command, TelegramHandler.Request request, String argument,
             long receivedAt) {
-        if (!notifyUser(new TelegramOperation.Reply(command.confirmation))) {
-            return;
-        }
+        api.deliver(List.of(new TelegramApi.OutgoingMessage(command.confirmation, List.of())), workers,
+                () -> confirmed(command, request, argument, receivedAt));
+    }
+
+    private void confirmed(TelegramOperation.Command command, TelegramHandler.Request request, String argument,
+            long receivedAt) {
         long confirmedAt = nanoTime.getAsLong();
         long latency = confirmedAt - receivedAt;
         if (latency > CONFIRMATION_LIMIT) {
@@ -103,19 +107,13 @@ class TelegramOperations {
         new Attempt(confirmedAt, timeout, () -> operation.prepare().apply(request, argument)).start();
     }
 
-    private boolean notifyUser(TelegramOperation.Reply reply) {
-        try {
-            api.sendMessage(reply.text(), reply.keyboard(), reply.disableLinkPreview(), reply.entities());
-            for (String additional : reply.additionalMessages()) {
-                api.sendMessage(additional, List.of(), reply.disableLinkPreview(), List.of());
-            }
-            return true;
-        } catch (RestClientException ex) {
-            if (!Thread.currentThread().isInterrupted()) {
-                LOG.warn("Telegram не подтвердил доставку сообщения ({}).", ex.getClass().getSimpleName());
-            }
-            return false;
+    private void notifyUser(TelegramOperation.Reply reply) {
+        var pages = new ArrayList<TelegramApi.OutgoingMessage>();
+        pages.add(new TelegramApi.OutgoingMessage(reply.text(), reply.keyboard(), reply.disableLinkPreview(), reply.entities()));
+        for (String text : reply.additionalMessages()) {
+            pages.add(new TelegramApi.OutgoingMessage(text, List.of(), reply.disableLinkPreview(), List.of()));
         }
+        api.deliver(pages, workers, () -> {});
     }
 
     private static long positiveNanos(Duration value, String name) {
@@ -172,7 +170,13 @@ class TelegramOperations {
                         return;
                     }
                 }
-                notifyUser(new TelegramOperation.Reply(PROGRESS));
+                if (api.deliveryDelayNanos() == 0) {
+                    try {
+                        api.sendMessage(PROGRESS);
+                    } catch (RestClientException ex) {
+                        LOG.debug("Telegram не подтвердил отправку сообщения о ходе операции.");
+                    }
+                }
             } finally {
                 delivery.unlock();
             }

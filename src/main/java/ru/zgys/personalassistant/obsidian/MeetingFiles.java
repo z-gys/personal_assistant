@@ -32,11 +32,17 @@ public class MeetingFiles {
 
     private final MarkdownVault vault;
     private final boolean configured;
+    private final int maxBytes;
 
     MeetingFiles(@Value("${assistant.obsidian.path:}") String path,
-            @Value("${assistant.obsidian.vault-name:}") String name) {
+            @Value("${assistant.obsidian.vault-name:}") String name,
+            @Value("${assistant.meetings.max-transcript-bytes:8388608}") int maxBytes) {
         vault = new MarkdownVault(path, name);
         configured = !path.isBlank();
+        if (maxBytes < 1 || maxBytes == Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Задайте положительный предел размера транскрипта.");
+        }
+        this.maxBytes = maxBytes;
     }
 
     public List<String> transcriptNames() throws IOException {
@@ -55,20 +61,43 @@ public class MeetingFiles {
         }
     }
 
-    public Optional<Reading> readTranscript(String filename) throws IOException {
+    private Path transcriptPath(String filename) throws IOException {
         Path root = vault.root();
         Path raw = root.resolve(TRANSCRIPT_DIRECTORY);
         Path file = raw.resolve(filename);
         if (!raw.equals(file.getParent())) {
             throw new IllegalArgumentException("Ожидается имя файла из папки raw.");
         }
+        checkDirectory(raw);
+        return file;
+    }
+
+    public Stamp stamp(String filename) throws IOException {
+        Path file = transcriptPath(filename);
+        var attributes = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        var version = MarkdownVault.version(file);
+        return new Stamp(attributes.fileKey(), attributes.size(), attributes.lastModifiedTime(),
+                version == null ? null : version.changed());
+    }
+
+    public record Stamp(Object fileKey, long size, FileTime modified, FileTime changed) {}
+
+    public static final class TooLarge extends IOException {}
+
+    public Optional<Reading> readTranscript(String filename) throws IOException {
         try {
-            checkDirectory(raw);
+            Path file = transcriptPath(filename);
             var before = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
             if (!before.isRegularFile()) {
                 return Optional.empty();
             }
-            byte[] bytes = MarkdownVault.readBytes(root, file);
+            if (before.size() > maxBytes) {
+                throw new TooLarge();
+            }
+            byte[] bytes;
+            try (var input = MarkdownVault.openMarkdown(vault.root(), file)) {
+                bytes = input.readNBytes((int) before.size() + 1);
+            }
             var after = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
             String digest = sha256(bytes);
             Version version = Version.of(before, digest);

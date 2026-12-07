@@ -8,8 +8,11 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordingFile;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -93,6 +96,31 @@ class MarkdownIndexTest {
                             .doesNotContain("Предисловие").hasSizeLessThanOrEqualTo(1200));
             assertThat(index.search("Справочник", 10)).singleElement().satisfies(hit ->
                     assertThat(hit.fragment()).contains("Предисловие"));
+        }
+    }
+
+    @Test
+    void warmSearchReadsNoUnchangedMarkdownContent() throws Exception {
+        Path vault = Files.createDirectory(directory.resolve("vault")).toRealPath();
+        String body = "example ".repeat(1024);
+        for (int i = 0; i < 128; i++) {
+            Files.writeString(vault.resolve(i + ".md"), body);
+        }
+        try (var index = new MarkdownIndex(vault.toString(), ""); var recording = new Recording()) {
+            assertThat(index.search("example", 6)).hasSize(6);
+            recording.enable("jdk.FileRead").withThreshold(Duration.ZERO);
+            recording.start();
+            assertThat(index.search("example", 6)).hasSize(6);
+            recording.stop();
+            Path file = directory.resolve("readings.jfr");
+            recording.dump(file);
+            long bytes = RecordingFile.readAllEvents(file).stream()
+                    .filter(event -> event.getEventType().getName().equals("jdk.FileRead"))
+                    .filter(event -> {
+                        String path = event.getString("path");
+                        return path != null && path.startsWith(vault + "/") && path.endsWith(".md");
+                    }).mapToLong(event -> event.getLong("bytesRead")).sum();
+            assertThat(bytes).isZero();
         }
     }
 

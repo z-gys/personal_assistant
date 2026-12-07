@@ -56,6 +56,8 @@ import ru.zgys.personalassistant.model.LinkOperationFixture;
 
 @ExtendWith(OutputCaptureExtension.class)
 class TelegramOperationsTest {
+    @TempDir
+    static Path chatDirectory;
     private static final String ARTICLE_URL = "https://example.test/article";
     private static final String PROGRESS = "Ещё работаю над запросом.";
     private static final String TIMEOUT = "Не удалось получить результат вовремя. Попробуйте ещё раз.";
@@ -331,6 +333,31 @@ class TelegramOperationsTest {
     }
 
     @Test
+    void timesOutWhileTheReadyToolIsWaitingForTheFileWriter(@TempDir Path vault) throws Exception {
+        Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), "Исходный документ.");
+        String url = "https://example.test/tool";
+        try (var tool = new LinkOperationFixture(vault);
+                var bot = new Fixture(Map.of("telegram.operations.link-timeout", "PT1S"),
+                        tool.operation(TelegramOperation.Command.SAVE_TOOL))) {
+            tool.expectSource(url).andRespond(withSuccess("Verifies backups.", MediaType.TEXT_PLAIN));
+            tool.expectCompletion().andRespond(description("Проверяет резервные копии."));
+            Thread preparation;
+            synchronized (tool.toolLinks()) {
+                bot.route("/save_tool " + url);
+                bot.runNext();
+                preparation = Thread.startVirtualThread(bot.workers.getQueue().remove());
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
+                        .until(() -> preparation.getState() == Thread.State.BLOCKED);
+                bot.advance(Duration.ofSeconds(1));
+                bot.runPending();
+            }
+            assertThat(preparation.join(Duration.ofSeconds(5))).isTrue();
+            assertThat(bot.messages).containsExactly("Посмотрю, что это за инструмент.", TIMEOUT);
+            assertThat(Files.readString(note)).isEqualTo("Исходный документ.");
+        }
+    }
+
+    @Test
     void savesThroughTheRouterOnlyWhenTheDescriptionArrivesBeforeTheDeadline(@TempDir Path vault) throws Exception {
         String old = "# Полезные ссылки\n";
         Path note = Files.writeString(vault.resolve("Полезные ссылки.md"), old);
@@ -512,6 +539,37 @@ class TelegramOperationsTest {
     }
 
     @Test
+    void retriesOnlyRejectedPagesAndStartsTheOperationOnceAfterAcknowledgment() {
+        var preparations = new AtomicInteger();
+        var publications = new AtomicInteger();
+        try (Fixture bot = new Fixture(new TelegramOperation(TelegramOperation.Command.ASK, (request, argument) -> {
+            preparations.incrementAndGet();
+            return () -> {
+                publications.incrementAndGet();
+                return new TelegramOperation.Reply("Ответ.", List.of(), List.of("Источник."), true, List.of());
+            };
+        }))) {
+            bot.onSend = () -> bot.sendStatus = switch (bot.messages.size()) {
+                case 1, 4 -> HttpStatus.TOO_MANY_REQUESTS;
+                default -> HttpStatus.OK;
+            };
+            bot.route("/ask Где заметка?");
+            bot.runPending();
+            bot.advance(Duration.ofSeconds(2));
+            bot.runPending();
+            assertThat(preparations).hasValue(0);
+            bot.advance(Duration.ofSeconds(1));
+            bot.runPending();
+            assertThat(bot.messages).containsExactly("Сейчас поищу.", "Сейчас поищу.", "Ответ.", "Источник.");
+            bot.advance(Duration.ofSeconds(3));
+            bot.runPending();
+            assertThat(bot.messages).containsExactly("Сейчас поищу.", "Сейчас поищу.", "Ответ.", "Источник.", "Источник.");
+            assertThat(preparations).hasValue(1);
+            assertThat(publications).hasValue(1);
+        }
+    }
+
+    @Test
     void doesNotPrepareWhenTheFirstMessageFails() throws Exception {
         AtomicInteger preparations = new AtomicInteger();
         try (Fixture fixture = new Fixture(new TelegramOperation(TelegramOperation.Command.ASK,
@@ -603,7 +661,8 @@ class TelegramOperationsTest {
                         onSend.run();
                         return MockRestResponseCreators.withStatus(sendStatus)
                                 .contentType(MediaType.APPLICATION_JSON)
-                                .body("""
+                                .body(sendStatus == HttpStatus.TOO_MANY_REQUESTS
+                                        ? "{\"ok\":false,\"parameters\":{\"retry_after\":3}}" : """
                                         {"ok":true,"result":{"message_id":1}}
                                         """)
                                 .createResponse(request);
@@ -618,7 +677,10 @@ class TelegramOperationsTest {
 
             context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test-timings", properties));
             context.getBeanFactory().setConversionService(ApplicationConversionService.getSharedInstance());
-            context.registerBean(TelegramApi.class, () -> new TelegramApi(client.build(), OWNER, JSON));
+            context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("chat-database",
+                    Map.of("assistant.sqlite.path", chatDirectory.resolve("chats.sqlite").toString())));
+            context.register(OwnerChatBinding.class);
+            context.registerBean(TelegramApi.class, () -> new TelegramApi(client.build(), OWNER, JSON, () -> timers.now, timers));
             context.registerBean(TelegramOwner.class, () -> OWNER);
             context.registerBean("telegramNanoTime", LongSupplier.class, () -> () -> timers.now);
             context.registerBean("telegramOperationWorkers", ExecutorService.class, () -> workers);

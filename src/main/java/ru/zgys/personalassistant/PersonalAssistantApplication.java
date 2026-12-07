@@ -31,6 +31,13 @@ public class PersonalAssistantApplication {
     }
 
     @Bean
+    ThreadPoolTaskScheduler indexScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("obsidian-index-");
+        return scheduler;
+    }
+
+    @Bean
     ThreadPoolTaskScheduler meetingImportScheduler() {
         var scheduler = new ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("meeting-import-");

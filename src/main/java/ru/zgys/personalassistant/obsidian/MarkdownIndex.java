@@ -1,7 +1,10 @@
 package ru.zgys.personalassistant.obsidian;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
+import java.nio.file.Path;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
@@ -10,17 +13,22 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.tartarus.snowball.ext.russianStemmer;
 
 @Component
 public class MarkdownIndex implements AutoCloseable {
@@ -29,6 +37,7 @@ public class MarkdownIndex implements AutoCloseable {
 
     private final MarkdownVault vault;
     private IndexedVault index;
+    private final Set<String> invalidated = new HashSet<>();
 
     MarkdownIndex(@Value("${assistant.obsidian.path:}") String vaultPath,
             @Value("${assistant.obsidian.vault-name:}") String vaultName) {
@@ -49,10 +58,17 @@ public class MarkdownIndex implements AutoCloseable {
             refresh();
         }
         try (var statement = index.database().prepareStatement("""
-                SELECT note_path, original_url, fragment FROM markdown_fragments
-                WHERE markdown_fragments MATCH ?
-                ORDER BY rank, note_path, rowid
-                LIMIT ?
+                WITH matches AS MATERIALIZED (
+                    SELECT note_path, coalesce(original_url, note_path) AS source, rank AS score, rowid AS id
+                    FROM markdown_fragments WHERE markdown_fragments MATCH ?
+                ), ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY source
+                            ORDER BY score, id) AS source_rank FROM matches
+                ), chosen AS MATERIALIZED (
+                    SELECT * FROM ranked ORDER BY source_rank, score, note_path, id LIMIT ?
+                )
+                SELECT f.note_path, f.original_url, f.fragment FROM chosen c JOIN markdown_fragments f ON f.rowid = c.id
+                ORDER BY c.source_rank, c.score, c.note_path, c.id
                 """)) {
             statement.setString(1, query);
             statement.setInt(2, limit);
@@ -90,7 +106,7 @@ public class MarkdownIndex implements AutoCloseable {
                 next.setAutoCommit(false);
                 statement.executeUpdate("""
                         CREATE VIRTUAL TABLE markdown_fragments USING fts5(
-                            note_path UNINDEXED, original_url UNINDEXED, title, fragment,
+                            note_path UNINDEXED, original_url UNINDEXED, fragment UNINDEXED, terms,
                             tokenize = 'unicode61 remove_diacritics 2'
                         )
                         """);
@@ -106,6 +122,7 @@ public class MarkdownIndex implements AutoCloseable {
         Connection database = index.database();
         try {
             index = applyChanges(index);
+            invalidated.clear();
         } catch (IOException | SQLException | RuntimeException ex) {
             try {
                 database.rollback();
@@ -126,17 +143,22 @@ public class MarkdownIndex implements AutoCloseable {
         Map<String, IndexedNote> current = new HashMap<>();
         long lastRowId = previous.lastRowId();
         try (var insert = database.prepareStatement("""
-                INSERT INTO markdown_fragments (rowid, note_path, original_url, title, fragment) VALUES (?, ?, ?, ?, ?)
+                INSERT INTO markdown_fragments (rowid, note_path, original_url, terms, fragment) VALUES (?, ?, ?, ?, ?)
                 """); var delete = database.prepareStatement("DELETE FROM markdown_fragments WHERE rowid BETWEEN ? AND ?")) {
             for (var file : vault.notes(root)) {
                 var relative = root.relativize(file);
                 String path = MarkdownVault.relativePath(relative);
+                var version = MarkdownVault.version(file);
+                IndexedNote existing = previous.notes().get(path);
+                if (existing != null && version != null && version.equals(existing.version()) && !invalidated.contains(path)) {
+                    current.put(path, existing);
+                    continue;
+                }
                 byte[] contents = MarkdownVault.readBytes(root, file);
                 String hash = hex.formatHex(digest.digest(contents));
-                IndexedNote existing = previous.notes().get(path);
                 if (existing != null) {
                     if (hash.equals(existing.hash())) {
-                        current.put(path, existing);
+                        current.put(path, new IndexedNote(version, hash, existing.firstRowId(), existing.lastRowId()));
                         continue;
                     }
                     deleteNote(delete, existing);
@@ -144,7 +166,7 @@ public class MarkdownIndex implements AutoCloseable {
                 // Фрагменты одной версии заметки занимают непрерывный диапазон новых rowid.
                 long firstRowId = lastRowId + 1;
                 lastRowId = insertNote(insert, path, vault.parseNote(relative, contents), lastRowId);
-                current.put(path, new IndexedNote(hash, firstRowId, lastRowId));
+                current.put(path, new IndexedNote(version, hash, firstRowId, lastRowId));
             }
             for (var entry : previous.notes().entrySet()) {
                 if (!current.containsKey(entry.getKey())) {
@@ -155,6 +177,40 @@ public class MarkdownIndex implements AutoCloseable {
         var updated = new IndexedVault(database, Map.copyOf(current), lastRowId);
         database.commit();
         return updated;
+    }
+
+    // Проверяем содержимое и на томах, где синхронизация может сохранить все видимые метки файла.
+    @Scheduled(fixedDelayString = "${assistant.obsidian.reconcile-interval:PT5M}",
+            initialDelayString = "${assistant.obsidian.reconcile-interval:PT5M}", scheduler = "indexScheduler")
+    void reconcile() throws IOException {
+        Map<String, IndexedNote> snapshot;
+        synchronized (this) {
+            if (index == null) {
+                return;
+            }
+            snapshot = index.notes();
+        }
+        Path root = vault.root();
+        var digest = sha256();
+        for (var entry : snapshot.entrySet()) {
+            String path = entry.getKey();
+            Path file = root.resolve(path);
+            boolean changed;
+            try (var input = new DigestInputStream(MarkdownVault.openMarkdown(root, file), digest)) {
+                digest.reset();
+                input.transferTo(OutputStream.nullOutputStream());
+                changed = !entry.getValue().hash().equals(HexFormat.of().formatHex(digest.digest()));
+            } catch (IOException ex) {
+                changed = true;
+            }
+            if (changed) {
+                synchronized (this) {
+                    if (index != null && Objects.equals(index.notes().get(path), entry.getValue())) {
+                        invalidated.add(path);
+                    }
+                }
+            }
+        }
     }
 
     private static MessageDigest sha256() {
@@ -181,7 +237,7 @@ public class MarkdownIndex implements AutoCloseable {
             String fragment = body.substring(start, end).strip();
             if (!fragment.isEmpty()) {
                 insert.setLong(1, ++lastRowId);
-                insert.setString(4, start == 0 ? note.title() : "");
+                insert.setString(4, String.join(" ", terms((start == 0 ? note.title() + " " : "") + fragment)));
                 insert.setString(5, fragment);
                 insert.executeUpdate();
             }
@@ -212,12 +268,22 @@ public class MarkdownIndex implements AutoCloseable {
     }
 
     private static String matchQuery(String question) {
-        var matcher = TERM.matcher(question);
-        var quotedTerms = new LinkedHashSet<String>();
+        return terms(question).stream().distinct().map(term -> "\"" + term + "\"")
+                .collect(Collectors.joining(" OR "));
+    }
+
+    private static List<String> terms(String text) {
+        var matcher = TERM.matcher(text);
+        var terms = new ArrayList<String>();
+        var stemmer = new russianStemmer();
         while (matcher.find()) {
-            quotedTerms.add("\"" + matcher.group().toLowerCase(Locale.ROOT) + "\"");
+            String term = matcher.group().toLowerCase(Locale.ROOT).replace('ё', 'е');
+            stemmer.setCurrent(term);
+            stemmer.stem();
+            String stem = stemmer.getCurrent();
+            terms.add(stem.isEmpty() ? term : stem);
         }
-        return String.join(" OR ", quotedTerms);
+        return terms;
     }
 
     @Override
@@ -243,7 +309,7 @@ public class MarkdownIndex implements AutoCloseable {
 
     private record IndexedVault(Connection database, Map<String, IndexedNote> notes, long lastRowId) {}
 
-    private record IndexedNote(String hash, long firstRowId, long lastRowId) {}
+    private record IndexedNote(MarkdownVault.FileVersion version, String hash, long firstRowId, long lastRowId) {}
 
     public record Hit(String notePath, URI noteUri, Optional<URI> originalUri, String fragment) {}
 }

@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -106,6 +107,17 @@ final class MarkdownVault {
         return relative.toString().replace(File.separatorChar, '/');
     }
 
+    record FileVersion(Object inode, Object device, FileTime changed, FileTime modified, long size) {}
+
+    static FileVersion version(Path file) throws IOException {
+        if (!file.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+            return null;
+        }
+        var attributes = Files.readAttributes(file, "unix:dev,ino,ctime,lastModifiedTime,size", LinkOption.NOFOLLOW_LINKS);
+        return new FileVersion(attributes.get("ino"), attributes.get("dev"), (FileTime) attributes.get("ctime"),
+                (FileTime) attributes.get("lastModifiedTime"), (Long) attributes.get("size"));
+    }
+
     Note parseNote(Path relative, byte[] bytes) throws IOException {
         String filename = relative.getFileName().toString();
         String title = filename.substring(0, filename.length() - ".md".length());
@@ -185,7 +197,7 @@ final class MarkdownVault {
         }
     }
 
-    private static InputStream openMarkdown(Path root, Path file) throws IOException {
+    static InputStream openMarkdown(Path root, Path file) throws IOException {
         Path parent = file.getParent();
         if (!file.startsWith(root) || !parent.equals(parent.toRealPath())) {
             throw new IOException("Путь к заметке изменился при чтении хранилища Obsidian.");

@@ -10,8 +10,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.regex.Pattern;
@@ -59,7 +60,11 @@ public final class ToolLinks {
         }
     }
 
-    public synchronized boolean appendIfNew(URI url, long updateId, String description) {
+    public boolean appendIfNew(URI url, long updateId, String description) {
+        return appendIfNew(url, updateId, description, () -> {});
+    }
+
+    public synchronized boolean appendIfNew(URI url, long updateId, String description, Runnable beforeWrite) {
         try {
             Path note = vault.root().resolve(NOTE);
             String marker = updateMarker(updateId);
@@ -75,7 +80,7 @@ public final class ToolLinks {
                     break;
                 }
                 String updated = withEntry(existing, url, marker, description);
-                if (replaceIfCurrent(note, version, updated)) {
+                if (replaceIfCurrent(note, version, updated, beforeWrite)) {
                     return true;
                 }
             }
@@ -165,22 +170,48 @@ public final class ToolLinks {
         }
     }
 
-    private boolean replaceIfCurrent(Path note, byte[] version, String content) throws IOException {
+    private boolean replaceIfCurrent(Path note, byte[] version, String content, Runnable beforeWrite) throws IOException {
         Path directory = note.getParent();
-        var permissions = Files.getFileAttributeView(note, PosixFileAttributeView.class, NOFOLLOW_LINKS);
+        var changed = Files.getAttribute(note, "unix:ctime", NOFOLLOW_LINKS);
         Path temp = Files.createTempFile(directory, ".assistant-links-", ".tmp");
         try {
-            Files.writeString(temp, content);
-            if (permissions != null) {
-                Files.setAttribute(temp, "posix:permissions", permissions.readAttributes().permissions(), NOFOLLOW_LINKS);
-            }
-            if (!stillCurrent(note, version)) {
+            copyAccess(note, temp);
+            Files.writeString(temp, content, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, NOFOLLOW_LINKS);
+            if (!stillCurrent(note, version) || !changed.equals(Files.getAttribute(note, "unix:ctime", NOFOLLOW_LINKS))) {
                 return false;
             }
+            beforeWrite.run();
             Files.move(temp, note, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             return true;
         } finally {
             Files.deleteIfExists(temp);
+        }
+    }
+
+    // POSIX ACL в Linux и расширенные ACL macOS недоступны через PosixFileAttributeView.
+    private static void copyAccess(Path note, Path temp) throws IOException {
+        var source = Files.readAttributes(note, PosixFileAttributes.class, NOFOLLOW_LINKS);
+        if (!source.isRegularFile()) {
+            throw new IOException("Ожидается обычный файл общих ссылок.");
+        }
+        var command = System.getProperty("os.name").startsWith("Mac")
+                ? new ProcessBuilder("/bin/cp", "-pP", note.toString(), temp.toString())
+                : new ProcessBuilder("/bin/cp", "-P", "--attributes-only", "--preserve=mode,ownership",
+                        "--", note.toString(), temp.toString());
+        var process = command.redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            if (process.waitFor() != 0) {
+                throw new IOException("Не удалось перенести права доступа к общему документу.");
+            }
+        } catch (InterruptedException ex) {
+            process.destroyForcibly();
+            Thread.currentThread().interrupt();
+            throw new IOException("Перенос прав доступа прерван.", ex);
+        }
+        var target = Files.readAttributes(temp, PosixFileAttributes.class, NOFOLLOW_LINKS);
+        if (!target.isRegularFile() || !source.owner().equals(target.owner()) || !source.group().equals(target.group())
+                || !source.permissions().equals(target.permissions())) {
+            throw new IOException("Права временного файла отличаются от прав общего документа.");
         }
     }
 

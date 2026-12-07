@@ -1,13 +1,15 @@
 package ru.zgys.personalassistant.telegram;
 
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -31,11 +33,19 @@ public class TelegramApi {
     private final RestClient client;
     private final TelegramOwner owner;
     private final ObjectMapper objectMapper;
+    private final LongSupplier nanoTime;
+    private final ScheduledExecutorService timers;
+    private long blockedUntil;
 
-    TelegramApi(@Qualifier("telegramRestClient") RestClient client, TelegramOwner owner, ObjectMapper objectMapper) {
+    TelegramApi(@Qualifier("telegramRestClient") RestClient client, TelegramOwner owner, ObjectMapper objectMapper,
+            @Qualifier("telegramNanoTime") LongSupplier nanoTime,
+            @Qualifier("telegramOperationTimers") ScheduledExecutorService timers) {
         this.client = client;
         this.owner = owner;
         this.objectMapper = objectMapper;
+        this.nanoTime = nanoTime;
+        this.timers = timers;
+        this.blockedUntil = nanoTime.getAsLong();
     }
 
     String getUsername() {
@@ -72,30 +82,50 @@ public class TelegramApi {
         sendMessage(text, keyboard, false, List.of());
     }
 
-    public void sendMessages(List<OutgoingMessage> messages, Executor worker) {
-        sendRemaining(List.copyOf(messages), 0, worker);
+    public void sendMessages(List<OutgoingMessage> messages, Executor worker, String failureNotice) {
+        var pages = List.copyOf(messages);
+        worker.execute(() -> deliver(pages, 0, worker, () -> {},
+                () -> deliver(List.of(new OutgoingMessage(failureNotice, List.of())), worker, () -> {})));
     }
 
-    private void sendRemaining(List<OutgoingMessage> messages, int from, Executor worker) {
+    void deliver(List<OutgoingMessage> messages, Executor worker, Runnable accepted) {
+        deliver(messages, 0, worker, accepted, () -> {});
+    }
+
+    private void deliver(List<OutgoingMessage> messages, int from, Executor worker, Runnable accepted, Runnable failed) {
         for (int i = from; i < messages.size(); i++) {
+            long delay = deliveryDelayNanos();
+            if (delay > 0) {
+                resumeAfter(delay, messages, i, worker, accepted, failed);
+                return;
+            }
             OutgoingMessage message = messages.get(i);
             try {
-                sendMessage(message.text(), message.keyboard());
+                sendMessage(message.text(), message.keyboard(), message.disableLinkPreview(), message.entities());
             } catch (HttpClientErrorException.TooManyRequests ex) {
-                int current = i;
-                CompletableFuture.delayedExecutor(retryAfter(ex), SECONDS, worker)
-                        .execute(() -> resumeDelivery(messages, current, worker));
+                resumeAfter(deliveryDelayNanos(), messages, i, worker, accepted, failed);
+                return;
+            } catch (RestClientException ex) {
+                LOG.warn("Telegram не подтвердил доставку сообщения ({}).", ex.getClass().getSimpleName());
+                failed.run();
                 return;
             }
         }
+        accepted.run();
     }
 
-    private void resumeDelivery(List<OutgoingMessage> messages, int from, Executor worker) {
-        try {
-            sendRemaining(messages, from, worker);
-        } catch (RestClientException ex) {
-            LOG.warn("Не удалось продолжить отправку сообщений Telegram ({}).", ex.getClass().getSimpleName());
-        }
+    private void resumeAfter(long delay, List<OutgoingMessage> messages, int from, Executor worker, Runnable accepted,
+            Runnable failed) {
+        timers.schedule(() -> worker.execute(() -> deliver(messages, from, worker, accepted, failed)), delay, NANOSECONDS);
+    }
+
+    public synchronized long deliveryDelayNanos() {
+        return Math.max(0, blockedUntil - nanoTime.getAsLong());
+    }
+
+    private synchronized void deferDelivery(int seconds) {
+        long now = nanoTime.getAsLong();
+        blockedUntil = now + Math.max(blockedUntil - now, SECONDS.toNanos(seconds));
     }
 
     private int retryAfter(HttpClientErrorException.TooManyRequests error) {
@@ -127,7 +157,12 @@ public class TelegramApi {
         if (!entities.isEmpty()) {
             request.put("entities", entities);
         }
-        call("sendMessage", request);
+        try {
+            call("sendMessage", request);
+        } catch (HttpClientErrorException.TooManyRequests ex) {
+            deferDelivery(retryAfter(ex));
+            throw ex;
+        }
     }
 
     void answerCallback(String callbackId, String text) {
@@ -161,9 +196,15 @@ public class TelegramApi {
 
     public record InlineButton(String text, @JsonProperty("callback_data") String callbackData) {}
 
-    public record OutgoingMessage(String text, List<List<InlineButton>> keyboard) {
+    public record OutgoingMessage(String text, List<List<InlineButton>> keyboard,
+            boolean disableLinkPreview, List<MessageEntity> entities) {
+        public OutgoingMessage(String text, List<List<InlineButton>> keyboard) {
+            this(text, keyboard, false, List.of());
+        }
+
         public OutgoingMessage {
             keyboard = keyboard.stream().map(List::copyOf).toList();
+            entities = List.copyOf(entities);
         }
     }
 

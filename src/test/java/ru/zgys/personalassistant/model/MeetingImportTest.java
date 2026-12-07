@@ -114,6 +114,81 @@ class MeetingImportTest {
     }
 
     @Test
+    void validatesCroppedAssignmentsAndConflictingSpeakerBindingsAgainstTheWholeMeeting() throws Exception {
+        String fragment = OWNER_NAME + " подготовит отчёт.";
+        String binding = "Спикер 1: Алексей Морозов.";
+        String uncertain = "Спикер 1: Я сверю отчёт.";
+        String promise = OWNER_NAME + ": Хорошо, я отправлю протокол.";
+        String second = "Спикер 2: Я соберу протокол.";
+        String explicit = "Спикер 2 — это Алексей Морозов.";
+        Files.writeString(raw.resolve(FILENAME), TRANSCRIPT + String.join("\n", "Анна или " + fragment, binding,
+                "Если Алексей Морозов подготовит отчёт, покажем заказчику.", "Спикер 1 — Анна.", uncertain,
+                promise, explicit, second, "Обсудили CI/CD."));
+        var result = summaryWithActions(List.of(
+                new Candidate("подготовит отчёт.", OWNER_NAME, "assignment", fragment),
+                new Candidate("подготовит отчёт", OWNER_NAME, "assignment", OWNER_NAME + " подготовит отчёт"),
+                new Candidate("Я сверю отчёт.", OWNER_NAME, "promise", uncertain, binding, ""),
+                new Candidate("Я соберу протокол.", OWNER_NAME, "promise", second, explicit, ""),
+                new Candidate("я отправлю протокол.", OWNER_NAME, "promise", promise)), List.of());
+        result.withArray("topics").add("CI/CD");
+        try (var fixture = new Fixture(OWNER_NAME, "")) {
+            fixture.expect(result);
+            fixture.scan();
+            fixture.scan();
+            assertThat(taskTexts()).containsExactlyInAnyOrder("я отправлю протокол.", "Я соберу протокол.");
+            assertThat(Files.readString(meetings.resolve(FILENAME))).contains("- CI/CD", "Анна пришлёт протокол завтра.");
+        }
+    }
+
+    @Test
+    void splitsLongMeetingsAndPublishesTheLastAgreementOnlyOnce() throws Exception {
+        String filler = "Обсудили расписание. ".repeat(18) + "\n";
+        String last = "Анна: Я пришлю протокол завтра.";
+        Files.writeString(raw.resolve(FILENAME), filler.repeat(24) + last);
+        var calls = new AtomicInteger();
+        try (var fixture = new Fixture()) {
+            fixture.model.expect(requestTo(MODEL_URL + "/chat/completions"))
+                    .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators
+                            .withStatus(org.springframework.http.HttpStatus.PAYLOAD_TOO_LARGE));
+            fixture.model.expect(org.springframework.test.web.client.ExpectedCount.manyTimes(),
+                    requestTo(MODEL_URL + "/chat/completions")).andRespond(request -> {
+                String chunk = transcriptFrom((MockClientHttpRequest) request);
+                assertThat(chunk.length()).isLessThanOrEqualTo(3000);
+                calls.incrementAndGet();
+                ObjectNode value = (ObjectNode) JSON.readTree(SUMMARY);
+                if (!chunk.contains(last)) {
+                    value.withArray("agreements").removeAll();
+                }
+                return completion(value.toString()).createResponse(request);
+            });
+            fixture.scan();
+            fixture.scan();
+            fixture.scan();
+            assertThat(calls.get()).isGreaterThan(1);
+            assertThat(Files.readString(meetings.resolve(FILENAME))).containsOnlyOnce("Анна пришлёт протокол завтра.");
+        }
+    }
+
+    @Test
+    void defersTransientFailureOfTheSameVersionAndPicksUpAnEditedFile() throws Exception {
+        Path file = Files.writeString(raw.resolve(FILENAME), TRANSCRIPT);
+        try (var fixture = new Fixture()) {
+            fixture.model.expect(requestTo(MODEL_URL + "/chat/completions"))
+                    .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withServiceUnavailable());
+            fixture.expectSummary();
+            fixture.scan();
+            fixture.scan();
+            fixture.scan();
+            fixture.scan();
+            assertThat(notes()).isEmpty();
+            Files.writeString(file, TRANSCRIPT + "\nНовая версия.");
+            fixture.scan();
+            fixture.scan();
+            assertStoredMeeting(1);
+        }
+    }
+
+    @Test
     void acceptsWholeOwnerNamesAndLinkedSpeakersAndLeavesUnclearActionsInTheNote() throws Exception {
         String group = "Анна и ЛЁША соберут вопросы.";
         String promise = "АЛЕКСЕЙ   МОРОЗОВ: Я отправлю протокол.";

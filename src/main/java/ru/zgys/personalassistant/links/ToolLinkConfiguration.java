@@ -28,6 +28,7 @@ import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 import ru.zgys.personalassistant.http.HttpLink;
 import ru.zgys.personalassistant.model.LanguageModel;
+import ru.zgys.personalassistant.model.RussianOutput;
 import ru.zgys.personalassistant.obsidian.ToolLinks;
 import ru.zgys.personalassistant.telegram.TelegramOperation;
 import ru.zgys.personalassistant.telegram.TelegramOperation.Reply;
@@ -48,7 +49,6 @@ class ToolLinkConfiguration {
              "properties":{"description":{"type":"string","maxLength":500}}}
             """;
     private static final Pattern WHITESPACE = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
-    private static final Pattern CYRILLIC = Pattern.compile("\\p{IsCyrillic}");
     private static final Pattern WEB_LINK = Pattern.compile("(?i)\\b(?:https?://|www\\.)");
 
     @Bean
@@ -65,14 +65,18 @@ class ToolLinkConfiguration {
             if (evidence.isEmpty()) {
                 return () -> SOURCE_UNAVAILABLE;
             }
-            String generated = model.structured(INSTRUCTIONS, evidence.get(), schema).get("description").asText();
+            String generated = model.structuredInRussian(INSTRUCTIONS, evidence.get(), schema, value -> {
+                String text = value.path("description").asText();
+                return text.isBlank() || RussianOutput.prose(text);
+            }).get("description").asText();
             String description = WHITESPACE.matcher(generated).replaceAll(" ").strip();
-            if (!CYRILLIC.matcher(description).find() || WEB_LINK.matcher(description).find()
+            if (description.isEmpty() || WEB_LINK.matcher(description).find()
                     || description.chars().anyMatch(Character::isISOControl)) {
                 throw new IllegalStateException("Модель вернула недопустимое описание инструмента.");
             }
-            return () -> links.appendIfNew(url, request.updateId(), description)
-                    ? new Reply("Добавил инструмент в «Полезные ссылки».") : ALREADY_SAVED;
+            return TelegramOperation.PreparedResult.guarded(beforeWrite ->
+                    links.appendIfNew(url, request.updateId(), description, beforeWrite)
+                            ? new Reply("Добавил инструмент в «Полезные ссылки».") : ALREADY_SAVED);
         });
     }
 
@@ -84,7 +88,7 @@ class ToolLinkConfiguration {
                     @Override
                     public InetAddress[] resolve(String host) throws UnknownHostException {
                         InetAddress[] addresses = Arrays.stream(super.resolve(host))
-                                .filter(ToolLinkConfiguration::isPublicAddress).toArray(InetAddress[]::new);
+                                .filter(PublicAddresses::allows).toArray(InetAddress[]::new);
                         if (addresses.length == 0) {
                             throw new UnknownHostException("Источник не имеет публичного адреса.");
                         }
@@ -131,15 +135,4 @@ class ToolLinkConfiguration {
         };
     }
 
-    private static boolean isPublicAddress(InetAddress address) {
-        if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
-                || address.isSiteLocalAddress() || address.isMulticastAddress()) {
-            return false;
-        }
-        byte[] bytes = address.getAddress();
-        int first = Byte.toUnsignedInt(bytes[0]);
-        int second = Byte.toUnsignedInt(bytes[1]);
-        return bytes.length == 4 ? first != 0 && first < 240 && !(first == 100 && (second & 192) == 64)
-                : (first & 224) == 32;
-    }
 }
