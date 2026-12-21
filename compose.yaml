@@ -1,0 +1,44 @@
+services:
+  bot:
+    image: ${ASSISTANT_IMAGE:?}
+    pull_policy: never
+    user: "10001:10001"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # sqlite-jdbc loads its native library from the private temporary directory.
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=128m,mode=0700,uid=10001,gid=10001
+    environment:
+      OWNER_ID: ${OWNER_ID:?}
+      TELEGRAM_USER_ID: ${TELEGRAM_USER_ID:?}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?}
+      LLAMA_BASE_URL: ${LLAMA_BASE_URL:?}
+      LLAMA_API_KEY: ${LLAMA_API_KEY:?}
+      IMAP_LOGIN: ${IMAP_LOGIN:?}
+      IMAP_APP_PASSWORD: ${IMAP_APP_PASSWORD:?}
+      CALDAV_URL: ${CALDAV_URL:?}
+      CALDAV_LOGIN: ${CALDAV_LOGIN:?}
+      CALDAV_APP_PASSWORD: ${CALDAV_APP_PASSWORD:?}
+      WIKI_ROOT_URL: ${WIKI_ROOT_URL:?}
+      WIKI_ORG_ID: ${WIKI_ORG_ID:?}
+      WIKI_TOKEN: ${WIKI_TOKEN:?}
+      WIKI_SYNC_TIME: "${WIKI_SYNC_TIME:-03:00}"
+      ASSISTANT_SQLITE_PATH: /state/personal-assistant.sqlite3
+      ASSISTANT_OBSIDIAN_PATH: /vault
+      ASSISTANT_OBSIDIAN_VAULT_NAME: ${ASSISTANT_OBSIDIAN_VAULT_NAME:?}
+      ASSISTANT_MEETINGS_OWNER_NAME: ${ASSISTANT_MEETINGS_OWNER_NAME:?}
+      ASSISTANT_MEETINGS_OWNER_ALIASES: ${ASSISTANT_MEETINGS_OWNER_ALIASES:-}
+    volumes:
+      - type: bind
+        source: ${OBSIDIAN_DIR:?}
+        target: /vault
+        bind:
+          create_host_path: false
+      - state:/state
+
+volumes:
+  state:

@@ -3,71 +3,59 @@ package ru.zgys.personalassistant.telegram;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.springframework.test.web.client.ExpectedCount.times;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
-import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.xpath;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withServerError;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
-import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 import static ru.zgys.personalassistant.model.LanguageModelFixture.completion;
+import static ru.zgys.personalassistant.telegram.TelegramBotFixture.CALDAV_URL;
+import static ru.zgys.personalassistant.telegram.TelegramBotFixture.JSON;
+import static ru.zgys.personalassistant.telegram.TelegramBotFixture.OWNER;
+import static ru.zgys.personalassistant.telegram.TelegramBotFixture.SENT;
+import static ru.zgys.personalassistant.telegram.TelegramBotFixture.calendarReport;
+import static ru.zgys.personalassistant.telegram.TelegramBotFixture.calendarResponse;
+import static ru.zgys.personalassistant.telegram.TelegramBotFixture.event;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.InstantSource;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
 import java.util.stream.IntStream;
 import javax.xml.xpath.XPathExpressionException;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.boot.convert.ApplicationConversionService;
-import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.client.MockClientHttpRequest;
-import org.springframework.mock.env.MockEnvironment;
-import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.ResponseCreator;
 import org.springframework.web.client.HttpServerErrorException;
-import org.springframework.web.client.RestClient;
 import ru.zgys.personalassistant.mail.Inbox;
-import ru.zgys.personalassistant.model.LanguageModel;
-import ru.zgys.personalassistant.model.LanguageModelFixture;
-import ru.zgys.personalassistant.tasks.TaskReminders;
-import ru.zgys.personalassistant.tasks.TaskStore;
+import ru.zgys.personalassistant.telegram.TelegramBotFixture.PausedResponse;
+import ru.zgys.personalassistant.mail.MailFeedback;
 
 class AddTaskCommandTest {
-    private static final TelegramOwner OWNER = new TelegramOwner("workspace-owner", 101, 202);
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final String MISSING_TEXT = "Напишите текст задачи после /add_task.";
+    private static final String UNIMPORTANT = "Отметил письмо как ошибочно включённое в бриф.";
+    private static final String UNKNOWN_MAIL = "Не нашёл письмо с таким ID. Скопируйте ID из брифа.";
     private static final String INVALID_DUE =
             "Проверьте дедлайн. Например, --due 2026-12-01 или --due 2026-12-01 14:30 (МСК).";
-    private static final ResponseCreator SENT = withSuccess("{\"ok\":true,\"result\":{}}", MediaType.APPLICATION_JSON);
-    private static final String CALDAV_URL = "https://caldav.yandex.ru/calendars/synthetic/events/";
     private static final Duration SHORT_BRIEF_TIMEOUT = Duration.ofSeconds(2);
 
     @TempDir
@@ -75,7 +63,7 @@ class AddTaskCommandTest {
 
     @Test
     void reportsAnIncompleteSummaryAfterAnUnconfirmedPage() {
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.server.expect(requestTo("https://telegram.test/sendMessage")).andRespond(withServerError());
             bot.expectReply("Не удалось доставить бриф полностью. Повторите /summary позже.", null, SENT);
             bot.requestSummary(1, "");
@@ -85,7 +73,7 @@ class AddTaskCommandTest {
     @Test
     void queuesTheEntireSummarySnapshotBeforeReturningToPolling() {
         var queue = new ArrayDeque<Runnable>();
-        try (var bot = new Fixture(database(), queue::add)) {
+        try (var bot = new TelegramBotFixture(database(), queue::add)) {
             bot.addMeetingTasks(OWNER.id(), List.of("Старая задача"));
             bot.requestSummary(1, "");
             bot.addMeetingTasks(OWNER.id(), List.of("Новая задача"));
@@ -101,7 +89,7 @@ class AddTaskCommandTest {
     @Test
     void doesNotSendAnUnsolicitedReminderUntilTheConfiguredPairHasBeenVerified() throws Exception {
         Instant deadline = Instant.parse("2026-12-01T11:30:00Z");
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(deadline);
             bot.expectReply("Добавил задачу „Демо“. Дедлайн — 01.12.2026 в 14:30 МСК.", null, SENT);
             bot.handler.handle().accept(new TelegramHandler.Request(OWNER.id(), 1), "Демо --due 2026-12-01 14:30");
@@ -109,7 +97,7 @@ class AddTaskCommandTest {
             assertThat(firstReminder(1)).isNull();
             bot.context.getBean(OwnerChatBinding.class).confirm();
         }
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(deadline);
             bot.expectReply("Наступил срок задачи №1.\nДемо", "complete_task:1", SENT);
             bot.runReminders();
@@ -122,7 +110,7 @@ class AddTaskCommandTest {
     @Test
     void sendsASeparateReminderWhenTheExplicitDeadlineArrives() {
         Instant deadline = Instant.parse("2026-12-01T11:30:00Z");
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(deadline.minusMillis(1));
             bot.send(41, "Подготовить демо --due 2026-12-01 14:30",
                     "Добавил задачу „Подготовить демо“. Дедлайн — 01.12.2026 в 14:30 МСК.");
@@ -137,7 +125,7 @@ class AddTaskCommandTest {
     @Test
     void dateOnlyRemindsAtSixMoscowTimeAndKeepsTheFirstTimestampAfterRestart() throws SQLException {
         Instant deadline = Instant.parse("2026-12-01T15:00:00Z");
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(deadline.minusSeconds(60));
             bot.send(41, "Открытая задача --due 2026-12-01",
                     "Добавил задачу „Открытая задача“. Дедлайн — 01.12.2026 в 18:00 МСК.");
@@ -157,7 +145,7 @@ class AddTaskCommandTest {
             bot.runReminders();
         }
 
-        try (var restarted = new Fixture(database())) {
+        try (var restarted = new TelegramBotFixture(database())) {
             restarted.now.set(deadline.plusSeconds(2));
             restarted.runReminders();
         }
@@ -170,7 +158,7 @@ class AddTaskCommandTest {
     void pausesAllDueRemindersUntilRetryAfterAndChecksTheirStatusAgain() throws Exception {
         Instant deadline = Instant.parse("2026-12-01T11:30:00Z");
         var nanos = new AtomicLong();
-        try (var bot = new Fixture(database(), Runnable::run, nanos::get)) {
+        try (var bot = new TelegramBotFixture(database(), Runnable::run, nanos::get)) {
             bot.now.set(deadline);
             for (int i = 1; i <= 2; i++) {
                 bot.send(i, "Демо " + i + " --due 2026-12-01 14:30",
@@ -197,7 +185,7 @@ class AddTaskCommandTest {
     @Test
     void retriesDeliveryAfterTelegramRejectsTheReminder() throws SQLException {
         Instant deadline = Instant.parse("2026-12-01T11:30:00Z");
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(deadline.minusSeconds(60));
             bot.send(41, "Подготовить демо --due 2026-12-01 14:30",
                     "Добавил задачу „Подготовить демо“. Дедлайн — 01.12.2026 в 14:30 МСК.");
@@ -220,7 +208,7 @@ class AddTaskCommandTest {
     @Test
     void retriesWritingTheConfirmationWithoutResendingTheReminder() throws SQLException {
         Instant deadline = Instant.parse("2026-12-01T11:30:00Z");
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(deadline.minusSeconds(60));
             bot.send(41, "Подготовить демо --due 2026-12-01 14:30",
                     "Добавил задачу „Подготовить демо“. Дедлайн — 01.12.2026 в 14:30 МСК.");
@@ -244,7 +232,7 @@ class AddTaskCommandTest {
     @Test
     void savesTaskTextAndConvertsMoscowDeadlinesToInstants() throws SQLException {
         long before = System.currentTimeMillis();
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             String text = "Сверить  план\nи параметр --due-date";
             bot.send(41, "  " + text + "  ", "Добавил задачу „" + text + "“.");
             bot.send(42, "Подготовить демо --due 2026-12-01",
@@ -277,7 +265,7 @@ class AddTaskCommandTest {
     @ParameterizedTest
     @ValueSource(strings = {"", "  ", "--due 2026-12-01", "\u00A0--due 2026-12-01"})
     void rejectsMissingText(String argument) throws SQLException {
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.send(41, argument, MISSING_TEXT);
         }
         assertThat(rows()).isEmpty();
@@ -287,7 +275,7 @@ class AddTaskCommandTest {
     @ValueSource(strings = {"", "2026-02-30", "2026-12-01 24:00", "2026-12-01 09:60",
             "2026-12-01 --due 2026-12-02", "2026-2-01", "2026-12-01 9:30", "2026-12-01 09:30 МСК"})
     void rejectsInvalidDeadline(String value) throws SQLException {
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.send(41, "Подготовить демо --due " + value, INVALID_DUE);
         }
         assertThat(rows()).isEmpty();
@@ -296,7 +284,7 @@ class AddTaskCommandTest {
     @Test
     void savesFullTextWhenTheConfirmationWouldExceedTelegramsLimit() throws SQLException {
         String text = "а".repeat(4086);
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.send(41, text, "Добавил задачу.");
         }
         assertThat(rows()).extracting(Row::text).containsExactly(text);
@@ -306,14 +294,14 @@ class AddTaskCommandTest {
     void retriesConfirmationAfterRestartWithoutChangingTheStoredTask() throws SQLException {
         String argument = "Подготовить демо --due 2026-12-01 14:30";
         String reply = "Добавил задачу „Подготовить демо“. Дедлайн — 01.12.2026 в 14:30 МСК.";
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.expectReply(reply, "complete_task:1", withServerError());
             assertThatThrownBy(() -> bot.handle(41, argument)).isInstanceOf(HttpServerErrorException.class);
         }
         List<Row> saved = rows();
         assertThat(saved).hasSize(1);
 
-        try (var restarted = new Fixture(database())) {
+        try (var restarted = new TelegramBotFixture(database())) {
             restarted.sendWithButton(41, argument, reply, "complete_task:1");
             assertThat(rows()).containsExactlyElementsOf(saved);
             restarted.sendWithButton(42, argument, reply, "complete_task:2");
@@ -323,7 +311,7 @@ class AddTaskCommandTest {
 
     @Test
     void showsTheMoscowDateAndRefreshesTheOpenTasksAfterClosingThem() throws SQLException {
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(Instant.parse("2026-12-01T21:15:00Z"));
             bot.send(41, "Подготовить демо --due 2026-12-01",
                     "Добавил задачу „Подготовить демо“. Дедлайн — 01.12.2026 в 18:00 МСК.");
@@ -368,7 +356,7 @@ class AddTaskCommandTest {
 
     @Test
     void showsOnlyOneOffMeetingsOverlappingTheMoscowDay() throws XPathExpressionException {
-        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+        try (var bot = new TelegramBotFixture(database(), Runnable::run, System::nanoTime, true)) {
             bot.now.set(Instant.parse("2026-12-01T21:15:00Z"));
             bot.addMeetingTasks(OWNER.id(), List.of("Подготовить отчёт"));
             var namespaces = Map.of("c", "urn:ietf:params:xml:ns:caldav");
@@ -428,7 +416,7 @@ class AddTaskCommandTest {
 
     @Test
     void distinguishesAnEmptyCalendarFromAnIncompleteCalDavResponse() {
-        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+        try (var bot = new TelegramBotFixture(database(), Runnable::run, System::nanoTime, true)) {
             bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport());
             bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarResponse("""
                     <d:response><d:href>/denied.ics</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>
@@ -445,7 +433,7 @@ class AddTaskCommandTest {
 
     @Test
     void showsPreparationSummaryAndBareMeetingFromTheSameCalendarDay() {
-        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+        try (var bot = new TelegramBotFixture(database(), Runnable::run, System::nanoTime, true)) {
             bot.now.set(Instant.parse("2026-12-01T22:00:00Z"));
             bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport(
                     event("discuss", "DTSTART:20261202T080000Z\nSUMMARY:Пилот\n"
@@ -495,7 +483,7 @@ class AddTaskCommandTest {
                     + "\"sentences\":[\"Итоги уже собрали. Обсудят план. Подтвердят даты.\"]}]}"
     })
     void keepsTasksAndMeetingTimeWhenTheModelOutputIsInvalid(String answer) {
-        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+        try (var bot = new TelegramBotFixture(database(), Runnable::run, System::nanoTime, true)) {
             bot.now.set(Instant.parse("2026-12-01T22:00:00Z"));
             bot.addMeetingTasks(OWNER.id(), List.of("Подготовить отчёт"));
             bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport(
@@ -506,6 +494,101 @@ class AddTaskCommandTest {
             assertThat(message.path("text").asText()).contains("№1 Подготовить отчёт")
                     .endsWith("09:00 — Релиз\n\nПодсказки к встречам недоступны.");
             assertThat(buttons(message)).containsExactly("complete_task:1");
+        }
+    }
+
+    @Test
+    void acceptsOnlyTheOwnersBriefIdEvenAfterRestartWithoutInbox() {
+        try (var bot = new TelegramBotFixture(database(), (start, end) -> importantMail(end))) {
+            bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[\"m-1\"]}"));
+            assertThat(bot.summary(1, "", 1).getFirst().path("text").asText()).contains("m-1 — Согласование");
+        }
+        try (var bot = new TelegramBotFixture(database())) {
+            bot.markUnimportant("other-owner", 2, "m-1", UNKNOWN_MAIL);
+            bot.markUnimportant(OWNER.id(), 3, "m-99", UNKNOWN_MAIL);
+            bot.markUnimportant(OWNER.id(), 4, "\u00a0m-1\u202f", UNIMPORTANT);
+            bot.markUnimportant(OWNER.id(), 5, "M-1", UNKNOWN_MAIL);
+            bot.markUnimportant(OWNER.id(), 6, "m-01", UNKNOWN_MAIL);
+            bot.markUnimportant(OWNER.id(), 7, "1", UNKNOWN_MAIL);
+            bot.markUnimportant(OWNER.id(), 8, "m-9223372036854775808", UNKNOWN_MAIL);
+            var feedback = bot.context.getBean(MailFeedback.class);
+            assertThat(feedback.unimportantCount("other-owner", bot.now.get())).isZero();
+            assertThat(feedback.unimportantCount(OWNER.id(), bot.now.get())).isOne();
+            assertThat(feedback.missedCount(OWNER.id(), bot.now.get())).isZero();
+        }
+    }
+
+    @Test
+    void preservesAnExistingMailIdAndConfirmsItWhenTheBriefIsDelivered() throws Exception {
+        Files.createDirectories(database().getParent());
+        executeSql("""
+                CREATE TABLE brief_mail (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL, account TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL, imap_uid INTEGER NOT NULL, message_id TEXT,
+                    UNIQUE (owner_id, account, uid_validity, imap_uid)
+                )
+                """);
+        executeSql("""
+                INSERT INTO brief_mail (id, owner_id, account, uid_validity, imap_uid)
+                VALUES (42, 'workspace-owner', 'owner@example.test', 90, 15)
+                """);
+        try (var bot = new TelegramBotFixture(database(), (start, end) -> importantMail(end))) {
+            bot.markUnimportant(OWNER.id(), 1, "m-42", UNKNOWN_MAIL);
+            bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[\"m-1\"]}"));
+            assertThat(bot.summary(2, "", 1).getFirst().path("text").asText()).contains("m-42 — Согласование");
+            bot.markUnimportant(OWNER.id(), 3, "m-1", UNKNOWN_MAIL);
+            bot.markUnimportant(OWNER.id(), 4, "m-42", UNIMPORTANT);
+        }
+    }
+
+    @Test
+    void retriesAnUnimportantMailReportAfterAnUnconfirmedReplyAndRestart() {
+        Instant first = Instant.parse("2026-12-21T07:00:00Z");
+        try (var bot = new TelegramBotFixture(database(), (start, end) -> importantMail(end))) {
+            bot.now.set(first);
+            bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[\"m-1\"]}"));
+            bot.summary(1, "", 1);
+            bot.expectReply(UNIMPORTANT, null, withServerError());
+            assertThatThrownBy(() -> bot.reportUnimportant(OWNER.id(), 2, "m-1"))
+                    .isInstanceOf(HttpServerErrorException.class);
+        }
+        try (var bot = new TelegramBotFixture(database())) {
+            bot.now.set(first.plusSeconds(5));
+            bot.markUnimportant(OWNER.id(), 2, "m-1", UNIMPORTANT);
+            var feedback = bot.context.getBean(MailFeedback.class);
+            assertThat(feedback.unimportantCount(OWNER.id(), first.minusMillis(1))).isZero();
+            assertThat(feedback.unimportantCount(OWNER.id(), first)).isOne();
+            assertThat(feedback.unimportantCount(OWNER.id(), bot.now.get())).isOne();
+            bot.markUnimportant(OWNER.id(), 3, "m-1", UNIMPORTANT);
+            assertThat(feedback.unimportantCount(OWNER.id(), bot.now.get())).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void acceptsFeedbackOnlyForMailOnPagesConfirmedByTelegram() {
+        var messages = IntStream.rangeClosed(1, 8)
+                .mapToObj(index -> new Inbox.Mail(index, Instant.EPOCH, true, null,
+                        "Я".repeat(240), "Т".repeat(300), "Данные.")).toList();
+        try (var bot = new TelegramBotFixture(database(), (start, end) -> new Inbox.Selection("owner@example.test", 90, messages))) {
+            bot.model.expectCompletion().andRespond(completion("""
+                    {"important_ids":["m-1","m-2","m-3","m-4","m-5","m-6","m-7","m-8"]}
+                    """));
+            bot.server.expect(requestTo("https://telegram.test/sendMessage")).andExpect(request -> {
+                var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                assertThat(body.path("text").asText()).contains("Открытых задач нет.", "m-1 —", "m-7 —")
+                        .doesNotContain("m-8 —");
+            }).andRespond(SENT);
+            bot.server.expect(requestTo("https://telegram.test/sendMessage")).andExpect(request -> {
+                var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                assertThat(body.path("text").asText()).contains("Важные письма\n\nm-8 —");
+            }).andRespond(withServerError());
+            bot.expectReply("Не удалось доставить бриф полностью. Повторите /summary позже.", null, SENT);
+            bot.now.set(Instant.parse("2026-12-21T07:00:00Z"));
+            bot.requestSummary(1, "");
+            bot.server.verify();
+            bot.server.reset();
+            bot.markUnimportant(OWNER.id(), 2, "m-7", UNIMPORTANT);
+            bot.markUnimportant(OWNER.id(), 3, "m-8", UNKNOWN_MAIL);
         }
     }
 
@@ -525,7 +608,7 @@ class AddTaskCommandTest {
         };
 
         for (long update = 1; update <= 2; update++) {
-            try (var bot = new Fixture(database(), inbox)) {
+            try (var bot = new TelegramBotFixture(database(), inbox)) {
                 bot.now.set(now);
                 bot.model.expectCompletion().andExpect(request -> {
                     var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
@@ -560,7 +643,7 @@ class AddTaskCommandTest {
         Instant now = Instant.parse("2026-12-07T10:30:00Z");
         Instant planned = Instant.parse("2026-12-07T05:00:00Z");
         var windows = new ArrayList<List<Instant>>();
-        try (var bot = new Fixture(database(), (start, end) -> {
+        try (var bot = new TelegramBotFixture(database(), (start, end) -> {
             windows.add(List.of(start, end));
             return new Inbox.Selection("owner@example.test", 90, List.of());
         })) {
@@ -600,7 +683,7 @@ class AddTaskCommandTest {
         var messages = IntStream.rangeClosed(1, 9)
                 .mapToObj(index -> new Inbox.Mail(index, now.minusSeconds(index), false, null,
                         "", "Письмо " + index, "Новые сведения.")).toList();
-        try (var bot = new Fixture(database(), (start, end) -> new Inbox.Selection("owner@example.test", 90, messages))) {
+        try (var bot = new TelegramBotFixture(database(), (start, end) -> new Inbox.Selection("owner@example.test", 90, messages))) {
             bot.now.set(now);
             bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[]}"));
             bot.model.expectCompletion().andExpect(request -> {
@@ -622,7 +705,7 @@ class AddTaskCommandTest {
     @Test
     void sendsCalendarAndTasksWhileMailIsStillBlocked() throws Exception {
         try (var worker = Executors.newVirtualThreadPerTaskExecutor(); var blockedMail = new PausedResponse(1);
-                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> {
+                var bot = new TelegramBotFixture(database(), worker, System::nanoTime, true, (start, end) -> {
                     blockedMail.awaitRelease();
                     return importantMail(end);
                 }, SHORT_BRIEF_TIMEOUT)) {
@@ -654,7 +737,7 @@ class AddTaskCommandTest {
     @Test
     void sendsImportantMailWhileCalendarIsStillBlocked() throws Exception {
         try (var worker = Executors.newVirtualThreadPerTaskExecutor(); var blockedCalendar = new PausedResponse(1);
-                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end),
+                var bot = new TelegramBotFixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end),
                         SHORT_BRIEF_TIMEOUT)) {
             bot.now.set(Instant.parse("2026-12-07T08:00:00Z"));
             bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(request -> {
@@ -680,7 +763,7 @@ class AddTaskCommandTest {
 
     @Test
     void showsCalendarWhenMailAndTaskStorageFail() throws SQLException {
-        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true, (start, end) -> {
+        try (var bot = new TelegramBotFixture(database(), Runnable::run, System::nanoTime, true, (start, end) -> {
             throw new Inbox.Unavailable();
         })) {
             bot.now.set(Instant.parse("2026-12-07T08:00:00Z"));
@@ -697,7 +780,7 @@ class AddTaskCommandTest {
     @Test
     void keepsCalendarAndTasksWhenTheModelFailsInBothSections() throws Exception {
         try (var worker = Executors.newVirtualThreadPerTaskExecutor();
-                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end))) {
+                var bot = new TelegramBotFixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end))) {
             expectBriefWithModelInput(bot);
             bot.model.expectCompletion().andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
             bot.model.expectCompletion().andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
@@ -711,7 +794,7 @@ class AddTaskCommandTest {
     @Test
     void sendsTheBriefWhenTheModelHangsAndDiscardsLateResultsWithoutSavingMailIds() throws Exception {
         try (var worker = Executors.newVirtualThreadPerTaskExecutor(); var blockedModel = new PausedResponse(2);
-                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end),
+                var bot = new TelegramBotFixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end),
                         SHORT_BRIEF_TIMEOUT)) {
             expectBriefWithModelInput(bot);
             ResponseCreator modelReply = request -> {
@@ -738,7 +821,7 @@ class AddTaskCommandTest {
         }
     }
 
-    private static void expectBriefWithModelInput(Fixture bot) {
+    private static void expectBriefWithModelInput(TelegramBotFixture bot) {
         bot.now.set(Instant.parse("2026-12-07T08:00:00Z"));
         bot.addMeetingTasks(OWNER.id(), List.of("Проверить отчёт"));
         bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport(
@@ -755,46 +838,6 @@ class AddTaskCommandTest {
     private static Inbox.Selection importantMail(Instant end) {
         return new Inbox.Selection("owner@example.test", 90, List.of(new Inbox.Mail(15, end.minusSeconds(1),
                 false, "<approval@example.test>", "team@example.test", "Согласование", "Проверьте заявку.")));
-    }
-
-    private static final class PausedResponse implements AutoCloseable {
-        private final CountDownLatch started;
-        private final CountDownLatch interrupted;
-        private final CountDownLatch released = new CountDownLatch(1);
-
-        PausedResponse(int callers) {
-            started = new CountDownLatch(callers);
-            interrupted = new CountDownLatch(callers);
-        }
-
-        void awaitRelease() {
-            started.countDown();
-            try {
-                waitForRelease();
-            } catch (InterruptedException ex) {
-                interrupted.countDown();
-                try {
-                    waitForRelease();
-                } catch (InterruptedException interruptedAgain) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-        }
-
-        private void waitForRelease() throws InterruptedException {
-            if (!released.await(10, SECONDS)) {
-                throw new AssertionError("Тест не освободил задержанный ответ.");
-            }
-        }
-
-        void release() {
-            released.countDown();
-        }
-
-        @Override
-        public void close() {
-            release();
-        }
     }
 
     private List<MailRow> shownMail() throws IOException {
@@ -815,31 +858,6 @@ class AddTaskCommandTest {
 
     private record MailRow(long id, String owner, String account, long uidValidity, long uid, String messageId) {}
 
-    private static String event(String uid, String properties) {
-        return "BEGIN:VEVENT\nUID:" + uid + "\nDTSTAMP:20261101T120000Z\n" + properties + "\nEND:VEVENT\n";
-    }
-
-    private static ResponseCreator calendarReport(String... resources) {
-        var responses = new StringBuilder();
-        for (int i = 0; i < resources.length; i++) {
-            responses.append("""
-                    <d:response><d:href>/%d.ics</d:href><d:propstat><d:prop><c:calendar-data><![CDATA[BEGIN:VCALENDAR
-                    VERSION:2.0
-                    PRODID:-//Test//RU
-                    %sEND:VCALENDAR
-                    ]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-                    """.formatted(i, resources[i]));
-        }
-        return calendarResponse(responses.toString());
-    }
-
-    private static ResponseCreator calendarResponse(String responses) {
-        return withStatus(HttpStatus.MULTI_STATUS).contentType(MediaType.APPLICATION_XML).body("""
-                <d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
-                %s</d:multistatus>
-                """.formatted(responses));
-    }
-
     @Test
     void paginatesAllTasksAndKeepsLongTaskTextWithItsButton() {
         String header = "Бриф на 02.12.2026\n\nОткрытые задачи\n\n";
@@ -853,7 +871,7 @@ class AddTaskCommandTest {
         tasks.add(longText);
         tasks.add("А".repeat(2500));
         tasks.add("Б".repeat(2500));
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             bot.now.set(Instant.parse("2026-12-01T21:15:00Z"));
             bot.addMeetingTasks(OWNER.id(), tasks);
             var messages = bot.summary(41, "", 6);
@@ -879,7 +897,7 @@ class AddTaskCommandTest {
 
     @Test
     void reportsUnavailableTasksSeparatelyFromAnEmptyBrief() throws SQLException {
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             executeSql("DROP TABLE tasks");
             var message = bot.summary(41, "", 1).getFirst();
             assertThat(message.path("text").asText()).isEqualTo("Не удалось получить список задач. Попробуйте позже.");
@@ -889,7 +907,7 @@ class AddTaskCommandTest {
 
     @Test
     void retriesOnlyTheRateLimitedPageAndThenSendsTheRestOfTheBrief() {
-        try (var bot = new Fixture(database())) {
+        try (var bot = new TelegramBotFixture(database())) {
             var tasks = new ArrayList<String>();
             for (int i = 1; i <= 21; i++) {
                 tasks.add("Проверить задачу " + i);
@@ -967,168 +985,4 @@ class AddTaskCommandTest {
 
     private record Row(long id, String ownerId, String source, String text, long createdAtMs, Instant dueAt,
             long updateId) {}
-
-    private static class Fixture implements AutoCloseable {
-        private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
-        private final MockRestServiceServer server;
-        private final MockRestServiceServer calendarServer;
-        private final LanguageModelFixture model = new LanguageModelFixture();
-        private final TelegramHandler handler;
-        private final AtomicReference<Instant> now = new AtomicReference<>(Instant.now());
-
-        Fixture(Path database) {
-            this(database, Runnable::run);
-        }
-
-        Fixture(Path database, Inbox inbox) {
-            this(database, Runnable::run, System::nanoTime, false, inbox);
-        }
-
-        Fixture(Path database, Executor worker) {
-            this(database, worker, System::nanoTime);
-        }
-
-        Fixture(Path database, Executor worker, LongSupplier nanos) {
-            this(database, worker, nanos, false);
-        }
-
-        Fixture(Path database, Executor worker, LongSupplier nanos, boolean withCalendar) {
-            this(database, worker, nanos, withCalendar, null);
-        }
-
-        Fixture(Path database, Executor worker, LongSupplier nanos, boolean withCalendar, Inbox inbox) {
-            this(database, worker, nanos, withCalendar, inbox, null);
-        }
-
-        Fixture(Path database, Executor worker, LongSupplier nanos, boolean withCalendar, Inbox inbox,
-                Duration briefTimeout) {
-            RestClient.Builder client = RestClient.builder().baseUrl("https://telegram.test");
-            server = MockRestServiceServer.bindTo(client).build();
-            var environment = new MockEnvironment() {
-                @Override
-                public Map<String, Object> getSystemEnvironment() {
-                    return withCalendar ? Map.of("CALDAV_LOGIN", "fixture", "CALDAV_APP_PASSWORD", "read-only") : Map.of();
-                }
-            };
-            environment.setProperty("assistant.sqlite.path", database.toString());
-            if (briefTimeout != null) {
-                environment.setProperty("assistant.brief.collection-timeout", briefTimeout.toString());
-            }
-            context.setEnvironment(environment);
-            context.getBeanFactory().setConversionService(ApplicationConversionService.getSharedInstance());
-            if (withCalendar) {
-                environment.setProperty("CALDAV_URL", CALDAV_URL);
-                var calendarClient = RestClient.builder();
-                calendarServer = MockRestServiceServer.bindTo(calendarClient).build();
-                context.addBeanFactoryPostProcessor(
-                        beans -> beans.registerSingleton("calDavRestClient", calendarClient.build()));
-            } else {
-                calendarServer = null;
-            }
-            var timers = new TelegramConfiguration().telegramOperationTimers();
-            context.registerBean("telegramOperationTimers", ScheduledThreadPoolExecutor.class, () -> timers);
-            context.registerBean(TelegramApi.class, () -> new TelegramApi(client.build(), OWNER, JSON, nanos, timers));
-            context.registerBean(TelegramOwner.class, () -> OWNER);
-            context.register(OwnerChatBinding.class);
-            context.registerBean(InstantSource.class, () -> now::get);
-            context.registerBean(ObjectMapper.class, () -> JSON);
-            context.registerBean(LanguageModel.class, model::model);
-            if (inbox != null) {
-                context.registerBean(Inbox.class, () -> inbox);
-            }
-            context.registerBean("telegramOperationWorkers", Executor.class, () -> worker);
-            context.registerBean("telegramNanoTime", LongSupplier.class, () -> nanos);
-            context.scan("ru.zgys.personalassistant.tasks", "ru.zgys.personalassistant.brief");
-            context.refresh();
-            handler = context.getBean("addTaskHandler", TelegramHandler.class);
-        }
-
-        void send(long updateId, String argument, String reply) {
-            sendWithButton(updateId, argument, reply, null);
-        }
-
-        void sendWithButton(long updateId, String argument, String reply, String callbackData) {
-            expectReply(reply, callbackData, SENT);
-            handle(updateId, argument);
-            server.verify();
-            server.reset();
-        }
-
-        void expectReply(String reply, String callbackData, ResponseCreator response) {
-            var expectation = server.expect(requestTo("https://telegram.test/sendMessage"))
-                    .andExpect(jsonPath("$.chat_id").value(202))
-                    .andExpect(jsonPath("$.text").value(reply));
-            if (callbackData != null) {
-                expectation.andExpect(jsonPath("$.reply_markup.inline_keyboard[0][0].callback_data")
-                        .value(callbackData));
-            }
-            expectation.andRespond(response);
-        }
-
-        void handle(long updateId, String argument) {
-            context.getBean(OwnerChatBinding.class).confirm();
-            handler.handle().accept(new TelegramHandler.Request(OWNER.id(), updateId), argument);
-        }
-
-        void runReminders() {
-            context.getBean(TaskReminders.class).sendDueReminders();
-        }
-
-        void complete(long updateId, long taskId) {
-            expectReply("Задача выполнена.", null, SENT);
-            context.getBean("completeTaskHandler", TelegramHandler.class).handle()
-                    .accept(new TelegramHandler.Request(OWNER.id(), updateId), Long.toString(taskId));
-            server.verify();
-            server.reset();
-        }
-
-        void addMeetingTasks(String ownerId, List<String> tasks) {
-            context.getBean(TaskStore.class).addFromMeeting(ownerId, UUID.randomUUID(), tasks, now.get());
-        }
-
-        List<JsonNode> summary(long updateId, String argument, int expectedCount) {
-            var messages = new ArrayList<JsonNode>();
-            server.expect(times(expectedCount), requestTo("https://telegram.test/sendMessage"))
-                    .andExpect(jsonPath("$.chat_id").value(202))
-                    .andRespond(request -> {
-                        messages.add(JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes()));
-                        return SENT.createResponse(request);
-                    });
-            requestSummary(updateId, argument);
-            server.verify();
-            server.reset();
-            return messages;
-        }
-
-        CompletableFuture<JsonNode> captureSummary() {
-            var sent = new CompletableFuture<JsonNode>();
-            server.expect(requestTo("https://telegram.test/sendMessage")).andRespond(request -> {
-                sent.complete(JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes()));
-                return SENT.createResponse(request);
-            });
-            return sent;
-        }
-
-        void expectPage(String firstButton, ResponseCreator response) {
-            server.expect(requestTo("https://telegram.test/sendMessage"))
-                    .andExpect(jsonPath("$.reply_markup.inline_keyboard[0][0].callback_data").value(firstButton))
-                    .andRespond(response);
-        }
-
-        void requestSummary(long updateId, String argument) {
-            context.getBean("summaryHandler", TelegramHandler.class).handle()
-                    .accept(new TelegramHandler.Request(OWNER.id(), updateId), argument);
-        }
-
-        @Override
-        public void close() {
-            try (context) {
-                server.verify();
-                model.verify();
-                if (calendarServer != null) {
-                    calendarServer.verify();
-                }
-            }
-        }
-    }
 }

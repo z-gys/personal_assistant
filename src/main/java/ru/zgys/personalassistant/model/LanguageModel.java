@@ -14,16 +14,17 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.networknt.schema.Schema;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.dialect.Dialects;
-import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.ai.openai.api.OpenAiApi.ChatCompletion;
 import org.springframework.ai.openai.api.OpenAiApi.ChatCompletion.Choice;
 import org.springframework.ai.openai.api.OpenAiApi.ChatCompletionFinishReason;
 import org.springframework.ai.openai.api.OpenAiApi.ChatCompletionMessage;
 import org.springframework.ai.openai.api.OpenAiApi.ChatCompletionMessage.Role;
 import org.springframework.ai.openai.api.OpenAiApi.ChatCompletionRequest;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
@@ -31,10 +32,10 @@ public final class LanguageModel {
     private static final String MODEL_ID = "gemma-4-12b-it-Q6_K";
     private static final SchemaRegistry SCHEMAS = SchemaRegistry.withDialect(Dialects.getDraft202012());
 
-    private final Optional<OpenAiApi> api;
+    private final Optional<RestClient> api;
     private final ObjectReader jsonReader;
 
-    LanguageModel(Optional<OpenAiApi> api, ObjectMapper mapper) {
+    LanguageModel(Optional<RestClient> api, ObjectMapper mapper) {
         this.api = api;
         this.jsonReader = mapper.reader()
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -84,10 +85,11 @@ public final class LanguageModel {
     }
 
     private String complete(ChatCompletionRequest request) {
-        OpenAiApi client = api.orElseThrow(ModelException::unavailable);
+        RestClient client = api.orElseThrow(ModelException::unavailable);
         ResponseEntity<ChatCompletion> response;
         try {
-            response = client.chatCompletionEntity(request);
+            response = client.post().uri("/chat/completions").contentType(MediaType.APPLICATION_JSON)
+                    .body(request).retrieve().toEntity(ChatCompletion.class);
         } catch (RestClientResponseException e) {
             if (e.getStatusCode().value() == 413 || (e.getStatusCode().value() == 400 && contextLimit(e))) {
                 throw ModelException.contextLimit();

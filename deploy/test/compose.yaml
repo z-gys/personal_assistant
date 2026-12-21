@@ -1,0 +1,21 @@
+services:
+  bot:
+    environment:
+      JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/test.jks -Djavax.net.ssl.trustStoreType=JKS
+      ASSISTANT_MEETINGS_IMPORT_INTERVAL: PT1S
+    volumes:
+      - ${STAND_DIR:?}/test.jks:/test.jks:ro
+  fixture:
+    image: python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+    command: python -B /fixture.py
+    volumes:
+      - ./deploy/test/fixture.py:/fixture.py:ro
+      - ${STAND_DIR:?}/tls:/tls:ro
+      - ${STAND_DIR:?}/control:/control
+    networks:
+      default:
+        aliases: [api.telegram.org, llama.test]
+
+networks:
+  default:
+    internal: true

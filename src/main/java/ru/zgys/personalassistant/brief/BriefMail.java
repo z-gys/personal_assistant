@@ -8,7 +8,6 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,6 +15,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import ru.zgys.personalassistant.brief.Brief.SectionLine;
 import ru.zgys.personalassistant.mail.Inbox;
 import ru.zgys.personalassistant.model.LanguageModel;
 import ru.zgys.personalassistant.model.ModelException;
@@ -43,14 +43,16 @@ final class BriefMail {
 
     private final Optional<Inbox> inbox;
     private final BriefMailStore store;
+    private final BriefRunStore runs;
     private final LanguageModel model;
     private final ObjectMapper mapper;
     private final ObjectNode schema;
 
-    BriefMail(Optional<Inbox> inbox, BriefMailStore store, LanguageModel model, ObjectMapper mapper)
+    BriefMail(Optional<Inbox> inbox, BriefMailStore store, BriefRunStore runs, LanguageModel model, ObjectMapper mapper)
             throws JsonProcessingException {
         this.inbox = inbox;
         this.store = store;
+        this.runs = runs;
         this.model = model;
         this.mapper = mapper;
         schema = mapper.readValue(RESPONSE_SCHEMA, ObjectNode.class);
@@ -60,30 +62,30 @@ final class BriefMail {
         return inbox.isPresent();
     }
 
-    Optional<Inbox.Selection> readManual(String owner, Instant requestedAt) {
-        Instant start = store.manualWindowStart(owner, requestedAt);
-        return start.isBefore(requestedAt) ? Optional.of(inbox.orElseThrow().read(start, requestedAt)) : Optional.empty();
+    Optional<Inbox.Selection> read(BriefRequest request) {
+        Instant start = request.plannedStart().orElseGet(() -> runs.manualWindowStart(request.owner(), request.at()));
+        return start.isBefore(request.at()) ? Optional.of(inbox.orElseThrow().read(start, request.at())) : Optional.empty();
     }
 
-    Supplier<String> prepare(String owner, Inbox.Selection selection, BooleanSupplier active) {
+    Supplier<List<SectionLine>> prepare(String owner, Inbox.Selection selection, BooleanSupplier active) {
         try {
             var chosen = classify(selection.messages(), active);
             if (chosen.isEmpty()) {
-                return () -> NO_IMPORTANT_MAIL;
+                return () -> SectionLine.plain(NO_IMPORTANT_MAIL);
             }
             return () -> save(owner, selection, chosen);
         } catch (ModelException | InvalidSelection ex) {
-            LOG.warn("Не удалось отобрать важные письма для ручного брифа ({}).", ex.getClass().getSimpleName());
-            return () -> CLASSIFICATION_UNAVAILABLE;
+            LOG.warn("Не удалось отобрать важные письма для брифа ({}).", ex.getClass().getSimpleName());
+            return () -> SectionLine.plain(CLASSIFICATION_UNAVAILABLE);
         }
     }
 
-    private String save(String owner, Inbox.Selection selection, List<Inbox.Mail> chosen) {
+    private List<SectionLine> save(String owner, Inbox.Selection selection, List<Inbox.Mail> chosen) {
         try {
-            return store.remember(owner, selection, chosen).stream().map(BriefMail::line).collect(Collectors.joining("\n"));
+            return store.remember(owner, selection, chosen).stream().map(BriefMail::line).toList();
         } catch (IllegalStateException ex) {
-            LOG.warn("Не удалось подготовить данные Почты в SQLite для ручного брифа.");
-            return STORAGE_UNAVAILABLE;
+            LOG.warn("Не удалось подготовить данные Почты в SQLite для брифа.");
+            return SectionLine.plain(STORAGE_UNAVAILABLE);
         }
     }
 
@@ -128,10 +130,12 @@ final class BriefMail {
         return "m-" + (index + 1);
     }
 
-    private static String line(BriefMailStore.IncludedMail entry) {
+    private static SectionLine line(BriefMailStore.IncludedMail entry) {
         var mail = entry.mail();
         String subject = mail.subject().isBlank() ? "Письмо без темы" : mail.subject();
-        return "m-" + entry.id() + " — " + subject + (mail.sender().isBlank() ? "" : " · " + mail.sender());
+        String text = BriefMailStore.displayId(entry.id()) + " — " + subject
+                + (mail.sender().isBlank() ? "" : " · " + mail.sender());
+        return new SectionLine(text, entry.id());
     }
 
     private static final class InvalidSelection extends RuntimeException {}

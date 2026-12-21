@@ -3,7 +3,7 @@ package ru.zgys.personalassistant.brief;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import java.time.Duration;
-import java.time.Instant;
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -22,25 +22,29 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import ru.zgys.personalassistant.brief.Brief.SectionLine;
 import ru.zgys.personalassistant.mail.Inbox;
 
 @Component
 final class BriefSources {
     private static final Logger LOG = LoggerFactory.getLogger(BriefSources.class);
+    private static final Duration MORNING_COLLECTION_LIMIT = Duration.ofSeconds(45);
     private final Optional<CalDavCalendar> calendar;
     private final MeetingPreparation preparation;
     private final BriefMail mail;
     private final Executor worker;
+    private final InstantSource clock;
     private final LongSupplier nanoTime;
     private final long timeout;
 
-    BriefSources(Optional<CalDavCalendar> calendar, MeetingPreparation preparation, BriefMail mail,
+    BriefSources(Optional<CalDavCalendar> calendar, MeetingPreparation preparation, BriefMail mail, InstantSource clock,
             @Qualifier("telegramOperationWorkers") Executor worker, @Qualifier("telegramNanoTime") LongSupplier nanoTime,
             @Value("${assistant.brief.collection-timeout:PT45S}") Duration timeout) {
         this.calendar = calendar;
         this.preparation = preparation;
         this.mail = mail;
         this.worker = worker;
+        this.clock = clock;
         this.nanoTime = nanoTime;
         this.timeout = timeout.toNanos();
         if (this.timeout <= 0) {
@@ -52,15 +56,22 @@ final class BriefSources {
         return calendar.isPresent() || mail.configured();
     }
 
-    List<Section> collect(Brief brief, String owner, Instant requestedAt) throws InterruptedException {
+    List<Section> collect(Brief brief, BriefRequest request) throws InterruptedException {
         long startedAt = nanoTime.getAsLong();
-        LongSupplier remaining = () -> timeout - (nanoTime.getAsLong() - startedAt);
+        // Reserve the end of the scheduled minute for SQLite and Telegram, even after a late wakeup.
+        var now = clock.instant();
+        boolean live = request.scheduled() && now.isBefore(request.at().plusSeconds(60));
+        long budget = live ? Math.min(timeout,
+                Duration.between(now, request.at().plus(MORNING_COLLECTION_LIMIT)).toNanos()) : timeout;
+        LongSupplier remaining = () -> budget - (nanoTime.getAsLong() - startedAt);
         var sources = new ArrayList<Source>();
-        calendar.ifPresent(source -> sources.add(new Source("Встречи", "Календарь недоступен. Попробуйте позже.",
-                remaining, result -> meetings(brief, source, result))));
-        if (mail.configured()) {
+        if (calendar.isPresent() || request.scheduled()) {
+            sources.add(new Source("Встречи", "Календарь недоступен. Попробуйте позже.",
+                    remaining, result -> calendar.ifPresent(source -> meetings(brief, source, result))));
+        }
+        if (mail.configured() || request.scheduled()) {
             sources.add(new Source("Важные письма", BriefMail.MAIL_UNAVAILABLE, remaining,
-                    result -> mail(owner, requestedAt, result)));
+                    result -> mail(request, result)));
         }
         try {
             for (var source : sources) {
@@ -91,13 +102,16 @@ final class BriefSources {
         }
     }
 
-    private void mail(String owner, Instant requestedAt, Source result) {
+    private void mail(BriefRequest request, Source result) {
+        if (!mail.configured()) {
+            return;
+        }
         try {
-            var selection = mail.readManual(owner, requestedAt);
+            var selection = mail.read(request);
             if (selection.isEmpty() || selection.get().messages().isEmpty()) {
                 result.offer(BriefMail.NO_IMPORTANT_MAIL);
             } else if (result.offer(BriefMail.CLASSIFICATION_UNAVAILABLE)) {
-                result.offer(mail.prepare(owner, selection.get(), result::active));
+                result.offer(mail.prepare(request.owner(), selection.get(), result::active));
             }
         } catch (Inbox.Unavailable ex) {
             LOG.warn("Не удалось получить входящие письма для брифа.");
@@ -107,19 +121,19 @@ final class BriefSources {
         }
     }
 
-    record Section(String title, String text) {}
+    record Section(String title, List<SectionLine> lines) {}
 
     private static final class Source {
         private final String title;
         private final LongSupplier remaining;
         private final FutureTask<Void> task;
-        private Supplier<String> accepted;
+        private Supplier<List<SectionLine>> accepted;
         private boolean sealed;
 
         Source(String title, String unavailable, LongSupplier remaining, Consumer<Source> collect) {
             this.title = title;
             this.remaining = remaining;
-            accepted = () -> unavailable;
+            accepted = () -> SectionLine.plain(unavailable);
             task = new FutureTask<>(() -> {
                 if (active()) {
                     collect.accept(this);
@@ -132,10 +146,10 @@ final class BriefSources {
         }
 
         boolean offer(String text) {
-            return offer(() -> text);
+            return offer(() -> SectionLine.plain(text));
         }
 
-        synchronized boolean offer(Supplier<String> content) {
+        synchronized boolean offer(Supplier<List<SectionLine>> content) {
             if (!active()) {
                 return false;
             }

@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -83,40 +84,54 @@ public class TelegramApi {
     }
 
     public void sendMessages(List<OutgoingMessage> messages, Executor worker, String failureNotice) {
-        var pages = List.copyOf(messages);
-        worker.execute(() -> deliver(pages, 0, worker, () -> {},
-                () -> deliver(List.of(new OutgoingMessage(failureNotice, List.of())), worker, () -> {})));
+        sendMessages(messages, worker, failureNotice, index -> {});
+    }
+
+    public void sendMessages(List<OutgoingMessage> messages, Executor worker, String failureNotice,
+            IntConsumer pageAccepted) {
+        var delivery = new Delivery(List.copyOf(messages), worker, pageAccepted, () -> {},
+                () -> deliver(List.of(new OutgoingMessage(failureNotice, List.of())), worker, () -> {}));
+        worker.execute(() -> deliver(delivery, 0));
+    }
+
+    public void sendMessages(List<OutgoingMessage> messages, Executor worker, IntConsumer pageAccepted,
+            Runnable accepted, Runnable failed) {
+        var delivery = new Delivery(List.copyOf(messages), worker, pageAccepted, accepted, failed);
+        worker.execute(() -> deliver(delivery, 0));
     }
 
     void deliver(List<OutgoingMessage> messages, Executor worker, Runnable accepted) {
-        deliver(messages, 0, worker, accepted, () -> {});
+        deliver(new Delivery(messages, worker, index -> {}, accepted, () -> {}), 0);
     }
 
-    private void deliver(List<OutgoingMessage> messages, int from, Executor worker, Runnable accepted, Runnable failed) {
-        for (int i = from; i < messages.size(); i++) {
+    private record Delivery(List<OutgoingMessage> pages, Executor worker, IntConsumer pageAccepted,
+            Runnable accepted, Runnable failed) {}
+
+    private void deliver(Delivery delivery, int from) {
+        for (int i = from; i < delivery.pages().size(); i++) {
             long delay = deliveryDelayNanos();
             if (delay > 0) {
-                resumeAfter(delay, messages, i, worker, accepted, failed);
+                resumeAfter(delay, delivery, i);
                 return;
             }
-            OutgoingMessage message = messages.get(i);
+            OutgoingMessage message = delivery.pages().get(i);
             try {
                 sendMessage(message.text(), message.keyboard(), message.disableLinkPreview(), message.entities());
             } catch (HttpClientErrorException.TooManyRequests ex) {
-                resumeAfter(deliveryDelayNanos(), messages, i, worker, accepted, failed);
+                resumeAfter(deliveryDelayNanos(), delivery, i);
                 return;
             } catch (RestClientException ex) {
                 LOG.warn("Telegram не подтвердил доставку сообщения ({}).", ex.getClass().getSimpleName());
-                failed.run();
+                delivery.failed().run();
                 return;
             }
+            delivery.pageAccepted().accept(i);
         }
-        accepted.run();
+        delivery.accepted().run();
     }
 
-    private void resumeAfter(long delay, List<OutgoingMessage> messages, int from, Executor worker, Runnable accepted,
-            Runnable failed) {
-        timers.schedule(() -> worker.execute(() -> deliver(messages, from, worker, accepted, failed)), delay, NANOSECONDS);
+    private void resumeAfter(long delay, Delivery delivery, int from) {
+        timers.schedule(() -> delivery.worker().execute(() -> deliver(delivery, from)), delay, NANOSECONDS);
     }
 
     public synchronized long deliveryDelayNanos() {

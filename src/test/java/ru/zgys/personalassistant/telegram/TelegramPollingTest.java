@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -35,6 +36,7 @@ import org.springframework.test.context.bean.override.convention.TestBean;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
+import ru.zgys.personalassistant.mail.MailFeedback;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "OWNER_ID=workspace-owner", "TELEGRAM_USER_ID=5000000001", "TELEGRAM_CHAT_ID=5000000002"
@@ -103,6 +105,8 @@ class TelegramPollingTest {
         RestClient.Builder builder = new TelegramConfiguration().telegramRestClient(environment).mutate();
         server = MockRestServiceServer.bindTo(builder).ignoreExpectOrder(true).build();
 
+        String missedMail = message(41, USER_ID, CHAT_ID, "private",
+                "/mail_missed@Assistant_Test_Bot \u00a0https://mail.360.yandex.ru/?uid=1001#/message/12345\u202f ");
         expect("getMe", "{}", "{\"username\":\"assistant_test_bot\"}");
         expect("getUpdates", INITIAL_POLL, "[" + String.join(",",
                 message(10, USER_ID, CHAT_ID, "private", "/ping"),
@@ -139,7 +143,15 @@ class TelegramPollingTest {
                 message(36, USER_ID, CHAT_ID, "private", "/ask Где регламент?"),
                 message(37, USER_ID + 1, CHAT_ID, "private", "/summary"),
                 message(38, USER_ID, CHAT_ID, "private", "/summary завтра"),
-                message(39, USER_ID, CHAT_ID, "private", "/summary@Assistant_Test_Bot")) + "]");
+                message(39, USER_ID, CHAT_ID, "private", "/summary@Assistant_Test_Bot"),
+                message(40, USER_ID + 1, CHAT_ID, "private",
+                        "/mail_missed https://mail.360.yandex.ru/?uid=1001#/message/12345"),
+                missedMail, missedMail,
+                message(42, USER_ID, CHAT_ID, "private", "/mail_missed https://example.org/article"),
+                message(43, USER_ID + 1, CHAT_ID, "private", "/mail_unimportant m-99"),
+                message(44, USER_ID, CHAT_ID, "private", "/mail_unimportant"),
+                message(45, USER_ID, CHAT_ID, "private", "/mail_unimportant m-42\u00a0m-43"),
+                message(46, USER_ID, CHAT_ID, "private", "/mail_unimportant@Assistant_Test_Bot m-99")) + "]");
         expect("sendMessage", """
                 {"chat_id":5000000002,"text":"Бот на связи.","reply_markup":{
                   "inline_keyboard":[[{"text":"Проверить кнопку","callback_data":"ping"}]]}}
@@ -179,8 +191,8 @@ class TelegramPollingTest {
         expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-33\"}", "true");
         expect("answerCallbackQuery", "{\"callback_query_id\":\"callback-34\"}", "true");
         expect("sendMessage", "{\"chat_id\":5000000002,\"text\":\"Задача выполнена.\"}", "{\"message_id\":6}");
-        expectTaskReplyTwice("Задача уже выполнена.");
-        expectTaskReplyTwice("Задача недоступна.");
+        expectReplyTwice("Задача уже выполнена.");
+        expectReplyTwice("Задача недоступна.");
         expect("sendMessage", """
                 {"chat_id":5000000002,"text":"Добавил задачу „Сверить задачу“. Дедлайн — 01.12.2026 в 18:00 МСК.",
                   "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №2","callback_data":"complete_task:2"}]]}}
@@ -197,10 +209,18 @@ class TelegramPollingTest {
                  "text":"Бриф на 01.12.2026\\n\\nОткрытые задачи\\n\\n№2 Сверить задачу\\nДедлайн — 01.12.2026 в 18:00 МСК.",
                  "reply_markup":{"inline_keyboard":[[{"text":"Закрыть №2","callback_data":"complete_task:2"}]]}}
                 """, "{\"message_id\":13}");
+        expectReplyTwice("Отметил письмо как пропущенное важное.");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Пришлите ссылку на письмо из рабочей Яндекс Почты."}
+                """, "{\"message_id\":14}");
+        expectReplyTwice("Укажите один ID письма из брифа. Например, /mail_unimportant m-42");
+        expect("sendMessage", """
+                {"chat_id":5000000002,"text":"Не нашёл письмо с таким ID. Скопируйте ID из брифа."}
+                """, "{\"message_id\":15}");
         server.expect(requestTo(endpoint("getUpdates")))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(content().json("""
-                        {"timeout":30,"allowed_updates":["message","callback_query"],"offset":40}
+                        {"timeout":30,"allowed_updates":["message","callback_query"],"offset":47}
                         """, JsonCompareMode.STRICT))
                 .andRespond(request -> {
                     OFFSET_ADVANCED.countDown();
@@ -223,7 +243,8 @@ class TelegramPollingTest {
     }
 
     @Test
-    void pollsAndDispatchesOnlyUpdatesFromTheConfiguredPrivateChatAndRemindsAboutOpenTasks() throws Exception {
+    void pollsAndDispatchesOnlyUpdatesFromTheConfiguredPrivateChatAndRemindsAboutOpenTasks(
+            @Autowired MailFeedback feedback) throws Exception {
         try {
             assertThat(OPERATION_STARTED.await(5, SECONDS)).isTrue();
             assertThat(OFFSET_ADVANCED.await(5, SECONDS)).isTrue();
@@ -233,6 +254,8 @@ class TelegramPollingTest {
         }
         server.verify(Duration.ofSeconds(5));
         tavilyServer.verify();
+        assertThat(feedback.missedCount("workspace-owner", DEADLINE)).isOne();
+        assertThat(feedback.unimportantCount("workspace-owner", DEADLINE)).isZero();
         assertThat(INVOCATIONS).containsExactly(
                 new Invocation(TelegramHandler.Type.COMMAND,
                         new TelegramHandler.Request("workspace-owner", 17), "Сохранить\nдве строки"),
@@ -259,7 +282,7 @@ class TelegramPollingTest {
         }
     }
 
-    private static void expectTaskReplyTwice(String text) {
+    private static void expectReplyTwice(String text) {
         server.expect(times(2), requestTo(endpoint("sendMessage")))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(content().json("""

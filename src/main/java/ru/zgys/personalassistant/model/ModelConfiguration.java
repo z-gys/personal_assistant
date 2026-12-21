@@ -8,12 +8,10 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
-import org.springframework.web.client.DefaultResponseErrorHandler;
 import org.springframework.web.client.RestClient;
 
 @Configuration(proxyBeanMethods = false)
@@ -23,7 +21,7 @@ class ModelConfiguration {
         return new LanguageModel(modelApi(environment, this::restClient), mapper);
     }
 
-    Optional<OpenAiApi> modelApi(ConfigurableEnvironment environment, Supplier<RestClient.Builder> restClient) {
+    Optional<RestClient> modelApi(ConfigurableEnvironment environment, Supplier<RestClient.Builder> restClient) {
         Map<String, Object> variables = environment.getSystemEnvironment();
         Object url = variables.get("LLAMA_BASE_URL");
         Object key = variables.get("LLAMA_API_KEY");
@@ -34,12 +32,9 @@ class ModelConfiguration {
             throw new IllegalArgumentException("Задайте LLAMA_API_KEY в окружении процесса.");
         }
         String baseUrl = httpsBaseUrl(url);
-        return Optional.of(OpenAiApi.builder()
+        return Optional.of(restClient.get()
                 .baseUrl(baseUrl)
-                .completionsPath("/chat/completions")
-                .apiKey(apiKey)
-                .restClientBuilder(restClient.get())
-                .responseErrorHandler(new DefaultResponseErrorHandler())
+                .defaultHeaders(headers -> headers.setBearerAuth(apiKey))
                 .build());
     }
 

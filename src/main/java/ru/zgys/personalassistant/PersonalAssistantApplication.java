@@ -31,6 +31,20 @@ public class PersonalAssistantApplication {
     }
 
     @Bean
+    ThreadPoolTaskScheduler morningBriefScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("morning-brief-");
+        return scheduler;
+    }
+
+    @Bean
+    ThreadPoolTaskScheduler morningBriefRecoveryScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("brief-recovery-");
+        return scheduler;
+    }
+
+    @Bean
     ThreadPoolTaskScheduler indexScheduler() {
         var scheduler = new ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("obsidian-index-");

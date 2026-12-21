@@ -26,12 +26,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.mock.http.client.MockClientHttpRequest;
 import org.springframework.test.web.client.MockRestServiceServer;
-import org.springframework.web.client.DefaultResponseErrorHandler;
 import org.springframework.web.client.RestClient;
 import ru.zgys.personalassistant.tasks.TaskStore;
 
@@ -599,9 +597,7 @@ class MeetingImportTest {
         Fixture(String ownerName, String aliases, Instant time) {
             RestClient.Builder client = RestClient.builder();
             model = MockRestServiceServer.bindTo(client).build();
-            var api = OpenAiApi.builder().baseUrl(MODEL_URL).apiKey("synthetic-key")
-                    .completionsPath("/chat/completions").restClientBuilder(client)
-                    .responseErrorHandler(new DefaultResponseErrorHandler()).build();
+            var api = client.baseUrl(MODEL_URL).build();
             context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("meeting-test", Map.of(
                     "assistant.obsidian.path", vault.toString(), "assistant.sqlite.path", database.toString(),
                     "assistant.meetings.owner-name", ownerName, "assistant.meetings.owner-aliases", aliases,

@@ -11,11 +11,8 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -99,7 +96,7 @@ public class MeetingFiles {
                 bytes = input.readNBytes((int) before.size() + 1);
             }
             var after = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
-            String digest = sha256(bytes);
+            String digest = MarkdownVault.sha256(bytes);
             Version version = Version.of(before, digest);
             if (!after.isRegularFile() || before.size() != bytes.length || !version.equals(Version.of(after, digest))) {
                 return Optional.empty();
@@ -164,14 +161,6 @@ public class MeetingFiles {
     private static void checkDirectory(Path directory) throws IOException {
         if (!directory.equals(directory.toRealPath()) || !Files.isDirectory(directory, NOFOLLOW_LINKS)) {
             throw new IOException("Недоступен каталог для импорта встреч.");
-        }
-    }
-
-    private static String sha256(byte[] bytes) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("Недоступен обязательный алгоритм SHA-256.", ex);
         }
     }
 

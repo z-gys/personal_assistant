@@ -154,11 +154,18 @@ public class TaskStore {
     }
 
     public List<OpenTask> openTasks(String ownerId) {
+        return openTasksAt(ownerId, Instant.ofEpochMilli(Long.MAX_VALUE));
+    }
+
+    public List<OpenTask> openTasksAt(String ownerId, Instant at) {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
-                SELECT id, text, due_at_ms FROM tasks WHERE owner_id = ? AND completed_at_ms IS NULL
+                SELECT id, text, due_at_ms FROM tasks WHERE owner_id = ? AND created_at_ms <= ?
+                    AND (completed_at_ms IS NULL OR completed_at_ms > ?)
                 ORDER BY created_at_ms, id
                 """)) {
             statement.setString(1, ownerId);
+            statement.setLong(2, at.toEpochMilli());
+            statement.setLong(3, at.toEpochMilli());
             try (var result = statement.executeQuery()) {
                 List<OpenTask> tasks = new ArrayList<>();
                 while (result.next()) {

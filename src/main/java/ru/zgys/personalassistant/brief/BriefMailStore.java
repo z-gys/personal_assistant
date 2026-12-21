@@ -2,8 +2,6 @@ package ru.zgys.personalassistant.brief;
 
 import java.io.IOException;
 import java.sql.SQLException;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -23,17 +21,6 @@ final class BriefMailStore {
         try (var connection = database.getConnection(); var statement = connection.createStatement()) {
             connection.setAutoCommit(false);
             statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS brief_runs (
-                        owner_id TEXT NOT NULL,
-                        planned_date TEXT NOT NULL,
-                        planned_at_ms INTEGER NOT NULL,
-                        PRIMARY KEY (owner_id, planned_date)
-                    )
-                    """);
-            statement.executeUpdate("""
-                    CREATE INDEX IF NOT EXISTS brief_runs_by_time ON brief_runs (owner_id, planned_at_ms)
-                    """);
-            statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS brief_mail (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_id TEXT NOT NULL,
@@ -41,26 +28,23 @@ final class BriefMailStore {
                         uid_validity INTEGER NOT NULL,
                         imap_uid INTEGER NOT NULL,
                         message_id TEXT,
+                        shown_id TEXT,
                         UNIQUE (owner_id, account, uid_validity, imap_uid)
                     )
                     """);
-            connection.commit();
-        }
-    }
-
-    Instant manualWindowStart(String owner, Instant requestedAt) {
-        try (var connection = database.getConnection(); var lookup = connection.prepareStatement("""
-                SELECT planned_at_ms FROM brief_runs
-                WHERE owner_id = ? AND planned_at_ms <= ?
-                ORDER BY planned_at_ms DESC LIMIT 1
-                """)) {
-            lookup.setString(1, owner);
-            lookup.setLong(2, requestedAt.toEpochMilli());
-            try (var result = lookup.executeQuery()) {
-                return result.next() ? Instant.ofEpochMilli(result.getLong(1)) : requestedAt.minus(Duration.ofHours(24));
+            boolean hasShownId;
+            try (var columns = statement.executeQuery(
+                    "SELECT 1 FROM pragma_table_info('brief_mail') WHERE name = 'shown_id'")) {
+                hasShownId = columns.next();
             }
-        } catch (SQLException ex) {
-            throw new IllegalStateException("Не удалось прочитать плановую границу брифа.", ex);
+            if (!hasShownId) {
+                // До появления подтверждений ID назначался ещё до попытки отправить бриф.
+                statement.executeUpdate("ALTER TABLE brief_mail ADD COLUMN shown_id TEXT");
+            }
+            statement.executeUpdate("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS brief_mail_shown ON brief_mail (owner_id, shown_id)
+                    """);
+            connection.commit();
         }
     }
 
@@ -92,6 +76,28 @@ final class BriefMailStore {
         } catch (SQLException ex) {
             throw new IllegalStateException("Не удалось сохранить ID важных писем.", ex);
         }
+    }
+
+    void markShown(String owner, List<Long> ids) {
+        try (var connection = database.getConnection(); var update = connection.prepareStatement("""
+                UPDATE brief_mail SET shown_id = ? WHERE owner_id = ? AND id = ? AND shown_id IS NULL
+                """)) {
+            connection.setAutoCommit(false);
+            update.setString(2, owner);
+            for (long id : ids) {
+                update.setString(1, displayId(id));
+                update.setLong(3, id);
+                update.addBatch();
+            }
+            update.executeBatch();
+            connection.commit();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Не удалось подтвердить показ писем из брифа.", ex);
+        }
+    }
+
+    static String displayId(long id) {
+        return "m-" + id;
     }
 
     record IncludedMail(long id, Inbox.Mail mail) {}

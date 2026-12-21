@@ -54,6 +54,12 @@ public record Brief(LocalDate date, List<TaskLine> openTasks) {
         return String.join("\n", lines);
     }
 
+    record SectionLine(String text, Long mailId) {
+        static List<SectionLine> plain(String text) {
+            return List.of(new SectionLine(text, null));
+        }
+    }
+
     private String meetingLine(CalDavCalendar.Meeting meeting) {
         var start = meeting.start().atZone(MOSCOW);
         String time = meeting.allDay() ? "Весь день"

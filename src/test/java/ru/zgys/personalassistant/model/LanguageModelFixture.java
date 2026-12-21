@@ -6,12 +6,10 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import java.util.Optional;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.ResponseActions;
 import org.springframework.test.web.client.ResponseCreator;
-import org.springframework.web.client.DefaultResponseErrorHandler;
 import org.springframework.web.client.RestClient;
 
 public final class LanguageModelFixture {
@@ -24,8 +22,7 @@ public final class LanguageModelFixture {
     public LanguageModelFixture() {
         var client = RestClient.builder();
         server = MockRestServiceServer.bindTo(client).build();
-        var api = OpenAiApi.builder().baseUrl(BASE_URL).apiKey("synthetic-key").completionsPath("/chat/completions")
-                .restClientBuilder(client).responseErrorHandler(new DefaultResponseErrorHandler()).build();
+        var api = client.baseUrl(BASE_URL).build();
         model = new LanguageModel(Optional.of(api), JSON);
     }
 
