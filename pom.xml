@@ -15,6 +15,7 @@
     <properties>
         <java.version>21</java.version>
         <spring-ai.version>1.1.8</spring-ai.version>
+        <commons-lang3.version>3.20.0</commons-lang3.version>
         <httpclient5.version>5.6.4</httpclient5.version>
         <httpcore5.version>5.4.3</httpcore5.version>
     </properties>
@@ -30,6 +31,15 @@
         </dependencies>
     </dependencyManagement>
     <dependencies>
+        <dependency>
+            <groupId>org.eclipse.angus</groupId>
+            <artifactId>angus-mail</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.mnode.ical4j</groupId>
+            <artifactId>ical4j</artifactId>
+            <version>4.4.0</version>
+        </dependency>
         <dependency>
             <groupId>com.github.rholder</groupId>
             <artifactId>snowball-stemmer</artifactId>

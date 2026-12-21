@@ -2,6 +2,7 @@ package ru.zgys.personalassistant.brief;
 
 import static ru.zgys.personalassistant.telegram.TelegramApi.MAX_MESSAGE_LENGTH;
 
+import java.time.Instant;
 import java.time.InstantSource;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -26,19 +27,22 @@ class SummaryCommand {
     private static final Logger LOG = LoggerFactory.getLogger(SummaryCommand.class);
     private static final Pattern ARGUMENT = Pattern.compile("\\S", Pattern.UNICODE_CHARACTER_CLASS);
     private static final String TASK_SEPARATOR = "\n\n";
+    private static final String TASKS_UNAVAILABLE = "Не удалось получить список задач. Попробуйте позже.";
     private static final int MAX_TASKS_PER_MESSAGE = 10;
 
     private final TaskStore tasks;
     private final TelegramApi api;
     private final InstantSource taskTime;
     private final Executor worker;
+    private final BriefSources sources;
 
     SummaryCommand(TaskStore tasks, TelegramApi api, InstantSource taskTime,
-            @Qualifier("telegramOperationWorkers") Executor worker) {
+            @Qualifier("telegramOperationWorkers") Executor worker, BriefSources sources) {
         this.tasks = tasks;
         this.api = api;
         this.taskTime = taskTime;
         this.worker = worker;
+        this.sources = sources;
     }
 
     @Bean
@@ -55,14 +59,56 @@ class SummaryCommand {
         var now = taskTime.instant();
         var date = LocalDate.ofInstant(now, Brief.MOSCOW);
         Brief brief;
+        List<OutgoingMessage> taskPages;
         try {
             brief = Brief.assemble(date, now, () -> tasks.openTasks(request.ownerId()));
+            taskPages = messages(brief);
         } catch (IllegalStateException ex) {
             LOG.warn("Не удалось получить открытые задачи для ручного брифа ({}).", ex.getClass().getSimpleName());
-            api.sendMessage("Не удалось получить список задач. Попробуйте позже.");
-            return;
+            if (!sources.configured()) {
+                api.sendMessage(TASKS_UNAVAILABLE);
+                return;
+            }
+            brief = new Brief(date, List.of());
+            taskPages = List.of(new OutgoingMessage(brief.heading() + TASK_SEPARATOR + TASKS_UNAVAILABLE, List.of()));
         }
-        api.sendMessages(messages(brief), worker, "Не удалось доставить бриф полностью. Повторите /summary позже.");
+        queueBrief(brief, taskPages, request.ownerId(), now);
+    }
+
+    private void queueBrief(Brief brief, List<OutgoingMessage> taskPages, String owner, Instant requestedAt) {
+        if (sources.configured()) {
+            worker.execute(() -> sendWithSources(brief, taskPages, owner, requestedAt));
+        } else {
+            send(taskPages);
+        }
+    }
+
+    private void sendWithSources(Brief brief, List<OutgoingMessage> taskPages, String owner, Instant requestedAt) {
+        try {
+            var pages = new ArrayList<>(taskPages);
+            for (var section : sources.collect(brief, owner, requestedAt)) {
+                appendSection(pages, brief, section.title(), section.text());
+            }
+            send(pages);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void appendSection(List<OutgoingMessage> messages, Brief brief, String title, String lines) {
+        var last = messages.getLast();
+        String section = title + TASK_SEPARATOR + lines;
+        if (last.text().length() + TASK_SEPARATOR.length() + section.length() <= MAX_MESSAGE_LENGTH) {
+            messages.set(messages.size() - 1,
+                    new OutgoingMessage(last.text() + TASK_SEPARATOR + section, last.keyboard()));
+        } else {
+            String heading = brief.heading() + TASK_SEPARATOR + title;
+            appendPages(messages, heading, heading, lines, List.of());
+        }
+    }
+
+    private void send(List<OutgoingMessage> messages) {
+        api.sendMessages(messages, worker, "Не удалось доставить бриф полностью. Повторите /summary позже.");
     }
 
     private static List<OutgoingMessage> messages(Brief brief) {
@@ -98,17 +144,20 @@ class SummaryCommand {
     }
 
     private static void appendLongTask(List<OutgoingMessage> messages, String heading, Brief.TaskLine task) {
-        String text = task.text();
+        appendPages(messages, heading, "Продолжение задачи №" + task.taskId(), task.text(),
+                List.of(List.of(CompleteTaskAction.button(task.taskId()))));
+    }
+
+    private static void appendPages(List<OutgoingMessage> messages, String heading, String continuation, String text,
+            List<List<InlineButton>> firstKeyboard) {
         for (int start = 0; start < text.length(); ) {
             boolean first = start == 0;
-            String prefix = (first ? heading : "Продолжение задачи №" + task.taskId()) + TASK_SEPARATOR;
+            String prefix = (first ? heading : continuation) + TASK_SEPARATOR;
             int end = start + Math.min(text.length() - start, MAX_MESSAGE_LENGTH - prefix.length());
             if (end < text.length() && Character.isSurrogatePair(text.charAt(end - 1), text.charAt(end))) {
                 end--;
             }
-            List<List<InlineButton>> keyboard = first ? List.of(List.of(CompleteTaskAction.button(task.taskId())))
-                    : List.of();
-            messages.add(new OutgoingMessage(prefix + text.substring(start, end), keyboard));
+            messages.add(new OutgoingMessage(prefix + text.substring(start, end), first ? firstKeyboard : List.of()));
             start = end;
         }
     }

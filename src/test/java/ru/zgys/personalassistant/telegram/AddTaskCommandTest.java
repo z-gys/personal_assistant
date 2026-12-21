@@ -1,14 +1,20 @@
 package ru.zgys.personalassistant.telegram;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.client.ExpectedCount.times;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.xpath;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withServerError;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import static ru.zgys.personalassistant.model.LanguageModelFixture.completion;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -20,11 +26,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import java.util.stream.IntStream;
+import javax.xml.xpath.XPathExpressionException;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -32,15 +43,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.convert.ApplicationConversionService;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
-import org.springframework.core.env.MapPropertySource;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.client.MockClientHttpRequest;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.ResponseCreator;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClient;
+import ru.zgys.personalassistant.mail.Inbox;
+import ru.zgys.personalassistant.model.LanguageModel;
+import ru.zgys.personalassistant.model.LanguageModelFixture;
 import ru.zgys.personalassistant.tasks.TaskReminders;
 import ru.zgys.personalassistant.tasks.TaskStore;
 
@@ -51,6 +67,8 @@ class AddTaskCommandTest {
     private static final String INVALID_DUE =
             "Проверьте дедлайн. Например, --due 2026-12-01 или --due 2026-12-01 14:30 (МСК).";
     private static final ResponseCreator SENT = withSuccess("{\"ok\":true,\"result\":{}}", MediaType.APPLICATION_JSON);
+    private static final String CALDAV_URL = "https://caldav.yandex.ru/calendars/synthetic/events/";
+    private static final Duration SHORT_BRIEF_TIMEOUT = Duration.ofSeconds(2);
 
     @TempDir
     Path tempDirectory;
@@ -349,6 +367,480 @@ class AddTaskCommandTest {
     }
 
     @Test
+    void showsOnlyOneOffMeetingsOverlappingTheMoscowDay() throws XPathExpressionException {
+        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+            bot.now.set(Instant.parse("2026-12-01T21:15:00Z"));
+            bot.addMeetingTasks(OWNER.id(), List.of("Подготовить отчёт"));
+            var namespaces = Map.of("c", "urn:ietf:params:xml:ns:caldav");
+            bot.calendarServer.expect(requestTo(CALDAV_URL))
+                    .andExpect(method(HttpMethod.valueOf("REPORT")))
+                    .andExpect(header("Depth", "1"))
+                    .andExpect(header("Authorization", "Basic Zml4dHVyZTpyZWFkLW9ubHk="))
+                    .andExpect(xpath("//c:time-range/@start", namespaces).string("20261201T210000Z"))
+                    .andExpect(xpath("//c:time-range/@end", namespaces).string("20261202T210000Z"))
+                    .andExpect(xpath("//c:calendar-data/c:expand", namespaces).doesNotExist())
+                    .andExpect(xpath("contains(//c:timezone, 'TZID:Europe/Moscow')", namespaces).booleanValue(true))
+                    .andRespond(calendarReport(
+                            event("local", "DTSTART:20261202T081500\nSUMMARY:Демо\\, итоги\n  и план"),
+                            event("end", "DTSTART:20261202T210000Z\nSUMMARY:Следующий день"),
+                            event("before", "DTSTART:20261201T200000Z\nDTEND:20261201T210000Z\nSUMMARY:Завершилась"),
+                            event("overnight", "DTSTART:20261201T205900Z\nDURATION:PT2M\nSUMMARY:Переход"),
+                            event("start", "DTSTART:20261201T210000Z\nSUMMARY:Ровно в полночь"),
+                            event("all-day", "DTSTART;VALUE=DATE:20261202\nSUMMARY:Выезд"),
+                            event("zoned", "DTSTART;TZID=Asia/Yekaterinburg:20261202T123000\nSUMMARY:Интервью"),
+                            """
+                            BEGIN:VTIMEZONE
+                            TZID:Sample/PlusFour
+                            BEGIN:STANDARD
+                            DTSTART:19700101T000000
+                            TZOFFSETFROM:+0400
+                            TZOFFSETTO:+0400
+                            END:STANDARD
+                            END:VTIMEZONE
+                            """ + event("custom-zone", "DTSTART;TZID=Sample/PlusFour:20261202T153000\nSUMMARY:Обсуждение"),
+                            event("series", "DTSTART:20261202T090000Z\nRRULE:FREQ=WEEKLY\nSUMMARY:Первый экземпляр")
+                                    + event("series", "RECURRENCE-ID:20261209T090000Z\n"
+                                            + "DTSTART:20261202T150000Z\nSUMMARY:Перенос экземпляра"),
+                            event("explicit", "DTSTART:20261202T100000Z\nRDATE:20261209T100000Z\nSUMMARY:Серия дат"),
+                            event("detached", "RECURRENCE-ID:20261202T090000Z\n"
+                                    + "DTSTART:20261202T160000Z\nSUMMARY:Отдельный экземпляр"),
+                            event("cancelled", "DTSTART:20261202T140000Z\nSTATUS:CANCELLED\nSUMMARY:Отмена")));
+
+            var summary = bot.summary(1, "", 1).getFirst();
+            assertThat(summary.path("text").asText()).isEqualTo("""
+                    Бриф на 02.12.2026
+
+                    Открытые задачи
+
+                    №1 Подготовить отчёт
+
+                    Встречи
+
+                    01.12 в 23:59 — Переход
+                    00:00 — Ровно в полночь
+                    Весь день — Выезд
+                    08:15 — Демо, итоги и план
+                    10:30 — Интервью
+                    14:30 — Обсуждение""");
+            assertThat(buttons(summary)).containsExactly("complete_task:1");
+        }
+    }
+
+    @Test
+    void distinguishesAnEmptyCalendarFromAnIncompleteCalDavResponse() {
+        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+            bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport());
+            bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarResponse("""
+                    <d:response><d:href>/denied.ics</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>
+                    """));
+            bot.addMeetingTasks(OWNER.id(), List.of("Открытая задача"));
+            var empty = bot.summary(1, "", 1).getFirst();
+            assertThat(empty.path("text").asText()).endsWith("Встречи\n\nНерегулярных встреч нет.");
+            var failed = bot.summary(2, "", 1).getFirst();
+            assertThat(failed.path("text").asText()).contains("Открытая задача")
+                    .endsWith("Встречи\n\nКалендарь недоступен. Попробуйте позже.");
+            assertThat(buttons(failed)).containsExactly("complete_task:1");
+        }
+    }
+
+    @Test
+    void showsPreparationSummaryAndBareMeetingFromTheSameCalendarDay() {
+        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+            bot.now.set(Instant.parse("2026-12-01T22:00:00Z"));
+            bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport(
+                    event("discuss", "DTSTART:20261202T080000Z\nSUMMARY:Пилот\n"
+                            + "DESCRIPTION:Обсудим итоги пилота. Команда сверит результаты опроса."),
+                    event("blank", "DTSTART:20261202T070000Z\nSUMMARY:Знакомство\nDESCRIPTION:\u00a0"),
+                    event("prepare", "DTSTART:20261202T060000Z\nSUMMARY:Подготовка к релизу\n"
+                            + "DESCRIPTION:Заранее сверьте план выпуска с журналом изменений и выпишите расхождения."),
+                    event("series", "DTSTART:20261202T100000Z\nRRULE:FREQ=WEEKLY\n"
+                            + "DESCRIPTION:Прочитайте протокол еженедельной встречи.")));
+            bot.model.expectCompletion().andExpect(request -> {
+                var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                var input = JSON.readTree(body.at("/messages/1/content").asText());
+                assertThat(input).isEqualTo(JSON.readTree("""
+                        {"meetings":[
+                          {"meeting_id":1,"description":"Заранее сверьте план выпуска с журналом изменений и выпишите расхождения."},
+                          {"meeting_id":3,"description":"Обсудим итоги пилота. Команда сверит результаты опроса."}
+                        ]}
+                        """));
+                assertThat(body.at("/response_format/schema/properties/notes/items/properties/sentences/maxItems").asInt())
+                        .isEqualTo(2);
+            }).andRespond(completion("""
+                    {"notes":[
+                      {"meeting_id":3,"kind":"summary","sentences":["На встрече обсудят итоги пилота.","Команда сверит результаты опроса."]},
+                      {"meeting_id":1,"kind":"preparation","sentences":["Сверьте план выпуска с журналом изменений и выпишите расхождения."]}
+                    ]}
+                    """));
+
+            var message = bot.summary(1, "", 1).getFirst();
+            assertThat(message.path("text").asText()).endsWith("""
+                    Встречи
+
+                    09:00 — Подготовка к релизу
+                    Подготовка — Сверьте план выпуска с журналом изменений и выпишите расхождения.
+                    10:00 — Знакомство
+                    11:00 — Пилот
+                    Кратко — На встрече обсудят итоги пилота. Команда сверит результаты опроса.""");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"notes\":[]}",
+            "{\"notes\":[{\"meeting_id\":2,\"kind\":\"summary\",\"sentences\":[\"Неверная сводка.\"]}]}",
+            "{\"notes\":[{\"meeting_id\":1,\"kind\":\"summary\",\"sentences\":[\"Первая сводка.\"]},"
+                    + "{\"meeting_id\":1,\"kind\":\"preparation\",\"sentences\":[\"Сверьте вторую сводку.\"]}]}",
+            "{\"notes\":[{\"meeting_id\":1,\"kind\":\"summary\","
+                    + "\"sentences\":[\"Итоги уже собрали. Обсудят план. Подтвердят даты.\"]}]}"
+    })
+    void keepsTasksAndMeetingTimeWhenTheModelOutputIsInvalid(String answer) {
+        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true)) {
+            bot.now.set(Instant.parse("2026-12-01T22:00:00Z"));
+            bot.addMeetingTasks(OWNER.id(), List.of("Подготовить отчёт"));
+            bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport(
+                    event("release", "DTSTART:20261202T060000Z\nSUMMARY:Релиз\nDESCRIPTION:Обсудим итоги.")));
+            bot.model.expectCompletion().andRespond(completion(answer));
+
+            var message = bot.summary(1, "", 1).getFirst();
+            assertThat(message.path("text").asText()).contains("№1 Подготовить отчёт")
+                    .endsWith("09:00 — Релиз\n\nПодсказки к встречам недоступны.");
+            assertThat(buttons(message)).containsExactly("complete_task:1");
+        }
+    }
+
+    @Test
+    void showsImportantReadAndUnreadMailWithIdsCommittedBeforeSendingTheBrief() {
+        Instant now = Instant.parse("2026-12-07T10:30:00Z");
+        Inbox inbox = (start, end) -> {
+            assertThat(start).isEqualTo(Instant.parse("2026-12-06T10:30:00Z"));
+            assertThat(end).isEqualTo(now);
+            return new Inbox.Selection("owner@example.test", 90, List.of(
+                    new Inbox.Mail(22, end.minusSeconds(1), true, "<read@example.test>", "team@example.test",
+                            "Окно обновления", "Подтвердите готовность команды."),
+                    new Inbox.Mail(18, end.minusSeconds(2), false, "<newsletter@example.test>", "news@example.test",
+                            "Рассылка", "Все операции завершились успешно."),
+                    new Inbox.Mail(15, start, false, "<unread@example.test>", "release@example.test",
+                            "Блокировка релиза", "Пришлите расписание миграции.")));
+        };
+
+        for (long update = 1; update <= 2; update++) {
+            try (var bot = new Fixture(database(), inbox)) {
+                bot.now.set(now);
+                bot.model.expectCompletion().andExpect(request -> {
+                    var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                    var input = JSON.readTree(body.at("/messages/1/content").asText());
+                    assertThat(input).isEqualTo(JSON.readTree("""
+                            {"messages":[
+                              {"id":"m-1","from":"team@example.test","subject":"Окно обновления","body":"Подтвердите готовность команды."},
+                              {"id":"m-2","from":"news@example.test","subject":"Рассылка","body":"Все операции завершились успешно."},
+                              {"id":"m-3","from":"release@example.test","subject":"Блокировка релиза","body":"Пришлите расписание миграции."}
+                            ]}
+                            """));
+                }).andRespond(completion("{\"important_ids\":[\"m-3\",\"m-1\"]}"));
+                bot.server.expect(requestTo("https://telegram.test/sendMessage")).andExpect(request -> {
+                    var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                    assertThat(body.path("text").asText()).endsWith("""
+                            Важные письма
+
+                            m-1 — Окно обновления · team@example.test
+                            m-2 — Блокировка релиза · release@example.test""");
+                    assertThat(shownMail()).containsExactly(
+                            new MailRow(1, OWNER.id(), "owner@example.test", 90, 22, "<read@example.test>"),
+                            new MailRow(2, OWNER.id(), "owner@example.test", 90, 15, "<unread@example.test>"));
+                }).andRespond(SENT);
+
+                bot.requestSummary(update, "");
+            }
+        }
+    }
+
+    @Test
+    void usesTheLatestPlanBoundaryForTheOwnerWithoutUpdatingIt() throws SQLException {
+        Instant now = Instant.parse("2026-12-07T10:30:00Z");
+        Instant planned = Instant.parse("2026-12-07T05:00:00Z");
+        var windows = new ArrayList<List<Instant>>();
+        try (var bot = new Fixture(database(), (start, end) -> {
+            windows.add(List.of(start, end));
+            return new Inbox.Selection("owner@example.test", 90, List.of());
+        })) {
+            executeSql("""
+                    INSERT INTO brief_runs (owner_id, planned_date, planned_at_ms) VALUES
+                    ('workspace-owner', '2026-12-06', %d), ('workspace-owner', '2026-12-07', %d),
+                    ('workspace-owner', '2026-12-08', %d), ('other-owner', '2026-12-07', %d)
+                    """.formatted(planned.minus(Duration.ofDays(1)).toEpochMilli(), planned.toEpochMilli(),
+                    planned.plus(Duration.ofDays(1)).toEpochMilli(), planned.plusSeconds(60).toEpochMilli()));
+            bot.now.set(now);
+            assertThat(bot.summary(1, "", 1).getFirst().path("text").asText())
+                    .endsWith("Важные письма\n\nВажных писем нет.");
+            bot.now.set(now.plusSeconds(60));
+            bot.summary(2, "", 1);
+            bot.now.set(planned);
+            bot.summary(3, "", 1);
+        }
+        assertThat(windows).containsExactly(List.of(planned, now), List.of(planned, now.plusSeconds(60)));
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database().toUri().toASCIIString());
+                var sql = connection.createStatement(); var rows = sql.executeQuery("""
+                        SELECT planned_date, planned_at_ms FROM brief_runs
+                        WHERE owner_id='workspace-owner' ORDER BY planned_date
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(2)).isEqualTo(planned.minus(Duration.ofDays(1)).toEpochMilli());
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(2)).isEqualTo(planned.toEpochMilli());
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(2)).isEqualTo(planned.plus(Duration.ofDays(1)).toEpochMilli());
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
+    @Test
+    void classifiesAllBatchesAndRejectsAnIdOutsideTheBatch() throws IOException {
+        Instant now = Instant.parse("2026-12-07T10:30:00Z");
+        var messages = IntStream.rangeClosed(1, 9)
+                .mapToObj(index -> new Inbox.Mail(index, now.minusSeconds(index), false, null,
+                        "", "Письмо " + index, "Новые сведения.")).toList();
+        try (var bot = new Fixture(database(), (start, end) -> new Inbox.Selection("owner@example.test", 90, messages))) {
+            bot.now.set(now);
+            bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[]}"));
+            bot.model.expectCompletion().andExpect(request -> {
+                var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                var entries = JSON.readTree(body.at("/messages/1/content").asText()).get("messages");
+                assertThat(entries.size()).isEqualTo(1);
+                assertThat(entries.get(0).path("subject").asText()).isEqualTo("Письмо 9");
+            }).andRespond(completion("{\"important_ids\":[\"m-1\"]}"));
+            bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[\"m-1\"]}"));
+            bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[\"m-2\"]}"));
+
+            assertThat(bot.summary(1, "", 1).getFirst().path("text").asText()).endsWith("m-1 — Письмо 9");
+            assertThat(bot.summary(2, "", 1).getFirst().path("text").asText())
+                    .endsWith("Не удалось определить важные письма. Попробуйте позже.");
+            assertThat(shownMail()).containsExactly(new MailRow(1, OWNER.id(), "owner@example.test", 90, 9, null));
+        }
+    }
+
+    @Test
+    void sendsCalendarAndTasksWhileMailIsStillBlocked() throws Exception {
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor(); var blockedMail = new PausedResponse(1);
+                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> {
+                    blockedMail.awaitRelease();
+                    return importantMail(end);
+                }, SHORT_BRIEF_TIMEOUT)) {
+            bot.now.set(Instant.parse("2026-12-07T08:00:00Z"));
+            bot.addMeetingTasks(OWNER.id(), List.of("Проверить отчёт"));
+            var calendarStarted = new CountDownLatch(1);
+            bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(request -> {
+                calendarStarted.countDown();
+                return calendarReport(event("demo", "DTSTART:20261207T090000Z\nSUMMARY:Демо"))
+                        .createResponse(request);
+            });
+            var sent = bot.captureSummary();
+
+            bot.requestSummary(1, "");
+            assertThat(blockedMail.started.await(5, SECONDS)).isTrue();
+            assertThat(calendarStarted.await(5, SECONDS)).isTrue();
+            var message = sent.get(5, SECONDS);
+            assertThat(message.path("text").asText()).contains("№1 Проверить отчёт", "12:00 — Демо")
+                    .endsWith("Почта недоступна. Попробуйте позже.");
+            assertThat(buttons(message)).containsExactly("complete_task:1");
+            assertThat(blockedMail.interrupted.await(5, SECONDS)).isTrue();
+            blockedMail.release();
+            worker.shutdown();
+            assertThat(worker.awaitTermination(5, SECONDS)).isTrue();
+            assertThat(shownMail()).isEmpty();
+        }
+    }
+
+    @Test
+    void sendsImportantMailWhileCalendarIsStillBlocked() throws Exception {
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor(); var blockedCalendar = new PausedResponse(1);
+                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end),
+                        SHORT_BRIEF_TIMEOUT)) {
+            bot.now.set(Instant.parse("2026-12-07T08:00:00Z"));
+            bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(request -> {
+                blockedCalendar.awaitRelease();
+                return calendarReport(event("demo", "DTSTART:20261207T090000Z\nSUMMARY:Демо\nDESCRIPTION:Сверьте план."))
+                        .createResponse(request);
+            });
+            bot.model.expectCompletion().andRespond(completion("{\"important_ids\":[\"m-1\"]}"));
+            var sent = bot.captureSummary();
+
+            bot.requestSummary(1, "");
+            assertThat(blockedCalendar.started.await(5, SECONDS)).isTrue();
+            assertThat(sent.get(5, SECONDS).path("text").asText())
+                    .contains("Календарь недоступен. Попробуйте позже.", "m-1 — Согласование · team@example.test")
+                    .doesNotContain("Демо");
+            assertThat(shownMail()).hasSize(1);
+            assertThat(blockedCalendar.interrupted.await(5, SECONDS)).isTrue();
+            blockedCalendar.release();
+            worker.shutdown();
+            assertThat(worker.awaitTermination(5, SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void showsCalendarWhenMailAndTaskStorageFail() throws SQLException {
+        try (var bot = new Fixture(database(), Runnable::run, System::nanoTime, true, (start, end) -> {
+            throw new Inbox.Unavailable();
+        })) {
+            bot.now.set(Instant.parse("2026-12-07T08:00:00Z"));
+            executeSql("DROP TABLE tasks");
+            bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport(
+                    event("demo", "DTSTART:20261207T090000Z\nSUMMARY:Демо")));
+
+            var message = bot.summary(1, "", 1).getFirst();
+            assertThat(message.path("text").asText()).contains("Не удалось получить список задач. Попробуйте позже.",
+                    "12:00 — Демо", "Почта недоступна. Попробуйте позже.");
+        }
+    }
+
+    @Test
+    void keepsCalendarAndTasksWhenTheModelFailsInBothSections() throws Exception {
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor();
+                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end))) {
+            expectBriefWithModelInput(bot);
+            bot.model.expectCompletion().andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+            bot.model.expectCompletion().andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+            var sent = bot.captureSummary();
+
+            bot.requestSummary(1, "");
+            assertBriefWithoutModel(sent.get(5, SECONDS));
+        }
+    }
+
+    @Test
+    void sendsTheBriefWhenTheModelHangsAndDiscardsLateResultsWithoutSavingMailIds() throws Exception {
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor(); var blockedModel = new PausedResponse(2);
+                var bot = new Fixture(database(), worker, System::nanoTime, true, (start, end) -> importantMail(end),
+                        SHORT_BRIEF_TIMEOUT)) {
+            expectBriefWithModelInput(bot);
+            ResponseCreator modelReply = request -> {
+                var body = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                var schema = body.at("/response_format/schema/properties");
+                blockedModel.awaitRelease();
+                String text = schema.has("notes") ? """
+                        {"notes":[{"meeting_id":1,"kind":"preparation","sentences":["Сверьте план."]}]}
+                        """ : "{\"important_ids\":[\"m-1\"]}";
+                return completion(text).createResponse(request);
+            };
+            bot.model.expectCompletion().andRespond(modelReply);
+            bot.model.expectCompletion().andRespond(modelReply);
+            var sent = bot.captureSummary();
+
+            bot.requestSummary(1, "");
+            assertThat(blockedModel.started.await(5, SECONDS)).isTrue();
+            assertBriefWithoutModel(sent.get(5, SECONDS));
+            assertThat(blockedModel.interrupted.await(5, SECONDS)).isTrue();
+            blockedModel.release();
+            worker.shutdown();
+            assertThat(worker.awaitTermination(5, SECONDS)).isTrue();
+            assertThat(shownMail()).isEmpty();
+        }
+    }
+
+    private static void expectBriefWithModelInput(Fixture bot) {
+        bot.now.set(Instant.parse("2026-12-07T08:00:00Z"));
+        bot.addMeetingTasks(OWNER.id(), List.of("Проверить отчёт"));
+        bot.calendarServer.expect(requestTo(CALDAV_URL)).andRespond(calendarReport(
+                event("demo", "DTSTART:20261207T090000Z\nSUMMARY:Демо\nDESCRIPTION:Сверьте план.")));
+    }
+
+    private static void assertBriefWithoutModel(JsonNode message) {
+        assertThat(message.path("text").asText()).contains("№1 Проверить отчёт", "12:00 — Демо",
+                "Подсказки к встречам недоступны.", "Не удалось определить важные письма. Попробуйте позже.")
+                .doesNotContain("Календарь недоступен", "Почта недоступна", "Согласование");
+        assertThat(buttons(message)).containsExactly("complete_task:1");
+    }
+
+    private static Inbox.Selection importantMail(Instant end) {
+        return new Inbox.Selection("owner@example.test", 90, List.of(new Inbox.Mail(15, end.minusSeconds(1),
+                false, "<approval@example.test>", "team@example.test", "Согласование", "Проверьте заявку.")));
+    }
+
+    private static final class PausedResponse implements AutoCloseable {
+        private final CountDownLatch started;
+        private final CountDownLatch interrupted;
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        PausedResponse(int callers) {
+            started = new CountDownLatch(callers);
+            interrupted = new CountDownLatch(callers);
+        }
+
+        void awaitRelease() {
+            started.countDown();
+            try {
+                waitForRelease();
+            } catch (InterruptedException ex) {
+                interrupted.countDown();
+                try {
+                    waitForRelease();
+                } catch (InterruptedException interruptedAgain) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        private void waitForRelease() throws InterruptedException {
+            if (!released.await(10, SECONDS)) {
+                throw new AssertionError("Тест не освободил задержанный ответ.");
+            }
+        }
+
+        void release() {
+            released.countDown();
+        }
+
+        @Override
+        public void close() {
+            release();
+        }
+    }
+
+    private List<MailRow> shownMail() throws IOException {
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database().toUri().toASCIIString());
+                var sql = connection.createStatement(); var result = sql.executeQuery("""
+                        SELECT id, owner_id, account, uid_validity, imap_uid, message_id FROM brief_mail ORDER BY id
+                        """)) {
+            var rows = new ArrayList<MailRow>();
+            while (result.next()) {
+                rows.add(new MailRow(result.getLong(1), result.getString(2), result.getString(3), result.getLong(4),
+                        result.getLong(5), result.getString(6)));
+            }
+            return rows;
+        } catch (SQLException ex) {
+            throw new IOException(ex);
+        }
+    }
+
+    private record MailRow(long id, String owner, String account, long uidValidity, long uid, String messageId) {}
+
+    private static String event(String uid, String properties) {
+        return "BEGIN:VEVENT\nUID:" + uid + "\nDTSTAMP:20261101T120000Z\n" + properties + "\nEND:VEVENT\n";
+    }
+
+    private static ResponseCreator calendarReport(String... resources) {
+        var responses = new StringBuilder();
+        for (int i = 0; i < resources.length; i++) {
+            responses.append("""
+                    <d:response><d:href>/%d.ics</d:href><d:propstat><d:prop><c:calendar-data><![CDATA[BEGIN:VCALENDAR
+                    VERSION:2.0
+                    PRODID:-//Test//RU
+                    %sEND:VCALENDAR
+                    ]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+                    """.formatted(i, resources[i]));
+        }
+        return calendarResponse(responses.toString());
+    }
+
+    private static ResponseCreator calendarResponse(String responses) {
+        return withStatus(HttpStatus.MULTI_STATUS).contentType(MediaType.APPLICATION_XML).body("""
+                <d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+                %s</d:multistatus>
+                """.formatted(responses));
+    }
+
+    @Test
     void paginatesAllTasksAndKeepsLongTaskTextWithItsButton() {
         String header = "Бриф на 02.12.2026\n\nОткрытые задачи\n\n";
         String firstPart = header + "№12 ";
@@ -479,6 +971,8 @@ class AddTaskCommandTest {
     private static class Fixture implements AutoCloseable {
         private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
         private final MockRestServiceServer server;
+        private final MockRestServiceServer calendarServer;
+        private final LanguageModelFixture model = new LanguageModelFixture();
         private final TelegramHandler handler;
         private final AtomicReference<Instant> now = new AtomicReference<>(Instant.now());
 
@@ -486,22 +980,64 @@ class AddTaskCommandTest {
             this(database, Runnable::run);
         }
 
+        Fixture(Path database, Inbox inbox) {
+            this(database, Runnable::run, System::nanoTime, false, inbox);
+        }
+
         Fixture(Path database, Executor worker) {
             this(database, worker, System::nanoTime);
         }
 
         Fixture(Path database, Executor worker, LongSupplier nanos) {
+            this(database, worker, nanos, false);
+        }
+
+        Fixture(Path database, Executor worker, LongSupplier nanos, boolean withCalendar) {
+            this(database, worker, nanos, withCalendar, null);
+        }
+
+        Fixture(Path database, Executor worker, LongSupplier nanos, boolean withCalendar, Inbox inbox) {
+            this(database, worker, nanos, withCalendar, inbox, null);
+        }
+
+        Fixture(Path database, Executor worker, LongSupplier nanos, boolean withCalendar, Inbox inbox,
+                Duration briefTimeout) {
             RestClient.Builder client = RestClient.builder().baseUrl("https://telegram.test");
             server = MockRestServiceServer.bindTo(client).build();
-            context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("testDatabase",
-                    Map.of("assistant.sqlite.path", database.toString())));
+            var environment = new MockEnvironment() {
+                @Override
+                public Map<String, Object> getSystemEnvironment() {
+                    return withCalendar ? Map.of("CALDAV_LOGIN", "fixture", "CALDAV_APP_PASSWORD", "read-only") : Map.of();
+                }
+            };
+            environment.setProperty("assistant.sqlite.path", database.toString());
+            if (briefTimeout != null) {
+                environment.setProperty("assistant.brief.collection-timeout", briefTimeout.toString());
+            }
+            context.setEnvironment(environment);
+            context.getBeanFactory().setConversionService(ApplicationConversionService.getSharedInstance());
+            if (withCalendar) {
+                environment.setProperty("CALDAV_URL", CALDAV_URL);
+                var calendarClient = RestClient.builder();
+                calendarServer = MockRestServiceServer.bindTo(calendarClient).build();
+                context.addBeanFactoryPostProcessor(
+                        beans -> beans.registerSingleton("calDavRestClient", calendarClient.build()));
+            } else {
+                calendarServer = null;
+            }
             var timers = new TelegramConfiguration().telegramOperationTimers();
             context.registerBean("telegramOperationTimers", ScheduledThreadPoolExecutor.class, () -> timers);
             context.registerBean(TelegramApi.class, () -> new TelegramApi(client.build(), OWNER, JSON, nanos, timers));
             context.registerBean(TelegramOwner.class, () -> OWNER);
             context.register(OwnerChatBinding.class);
             context.registerBean(InstantSource.class, () -> now::get);
+            context.registerBean(ObjectMapper.class, () -> JSON);
+            context.registerBean(LanguageModel.class, model::model);
+            if (inbox != null) {
+                context.registerBean(Inbox.class, () -> inbox);
+            }
             context.registerBean("telegramOperationWorkers", Executor.class, () -> worker);
+            context.registerBean("telegramNanoTime", LongSupplier.class, () -> nanos);
             context.scan("ru.zgys.personalassistant.tasks", "ru.zgys.personalassistant.brief");
             context.refresh();
             handler = context.getBean("addTaskHandler", TelegramHandler.class);
@@ -564,6 +1100,15 @@ class AddTaskCommandTest {
             return messages;
         }
 
+        CompletableFuture<JsonNode> captureSummary() {
+            var sent = new CompletableFuture<JsonNode>();
+            server.expect(requestTo("https://telegram.test/sendMessage")).andRespond(request -> {
+                sent.complete(JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes()));
+                return SENT.createResponse(request);
+            });
+            return sent;
+        }
+
         void expectPage(String firstButton, ResponseCreator response) {
             server.expect(requestTo("https://telegram.test/sendMessage"))
                     .andExpect(jsonPath("$.reply_markup.inline_keyboard[0][0].callback_data").value(firstButton))
@@ -579,6 +1124,10 @@ class AddTaskCommandTest {
         public void close() {
             try (context) {
                 server.verify();
+                model.verify();
+                if (calendarServer != null) {
+                    calendarServer.verify();
+                }
             }
         }
     }
